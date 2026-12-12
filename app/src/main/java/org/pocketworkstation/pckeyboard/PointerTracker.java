@@ -586,12 +586,21 @@ public class PointerTracker {
                     code = key.codes[mTapCount];
                 }
                 /*
-                 * Swap the first and second values in the codes array if the primary code is not
-                 * the first value but the second value in the array. This happens when key
-                 * debouncing is in effect.
+                 * Ensure codes[0] matches primary code when key debouncing or Bayesian snapping applies.
                  */
-                if (codes.length >= 2 && codes[0] != code && codes[1] == code) {
-                    codes[1] = codes[0];
+                if (codes.length >= 2 && codes[0] != code) {
+                    int foundAt = -1;
+                    for (int idx = 1; idx < codes.length; idx++) {
+                        if (codes[idx] == code) {
+                            foundAt = idx;
+                            break;
+                        }
+                    }
+                    if (foundAt > 0) {
+                        codes[foundAt] = codes[0];
+                    } else {
+                        System.arraycopy(codes, 0, codes, 1, codes.length - 1);
+                    }
                     codes[0] = code;
                 }
                 if (listener != null) {

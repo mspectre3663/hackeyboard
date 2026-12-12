@@ -186,6 +186,13 @@ public class Suggest implements Dictionary.WordCallback {
         final int suggestionLength = suggestion.length();
         final int minLength = Math.min(originalLength, suggestionLength);
         if (minLength <= 2) return true;
+        if (suggestion != null && originalLength >= 5) {
+            for (int i = 1; i < suggestionLength - 1; i++) {
+                if (suggestion.charAt(i) == ' ') {
+                    return true;
+                }
+            }
+        }
         final boolean isPersian = FontUtils.containsPersian(original) || FontUtils.containsPersian(suggestion);
         final SmartTouchEngine smartTouch = SmartTouchEngine.getInstance();
         final boolean smartOn = smartTouch.isEnabled();
@@ -267,20 +274,21 @@ public class Suggest implements Dictionary.WordCallback {
                             mNextLettersFrequencies);
                 }
                 char currentChar = wordComposer.getTypedWord().charAt(0);
-                char currentCharUpper = Character.toUpperCase(currentChar);
+                char currentCharNorm = SmartTouchEngine.normalizeCharForLayout(currentChar);
                 int count = 0;
                 int bigramSuggestionSize = mBigramSuggestions.size();
-                for (int i = 0; i < bigramSuggestionSize; i++) {
-                    if (mBigramSuggestions.get(i).charAt(0) == currentChar
-                            || mBigramSuggestions.get(i).charAt(0) == currentCharUpper) {
+                for (int i = 0; i < bigramSuggestionSize && count < mPrefMaxSuggestions; i++) {
+                    CharSequence bg = mBigramSuggestions.get(i);
+                    if (bg.length() > 0 && (bg.charAt(0) == currentChar
+                            || SmartTouchEngine.normalizeCharForLayout(bg.charAt(0)) == currentCharNorm)) {
                         int poolSize = mStringPool.size();
                         StringBuilder sb = poolSize > 0 ?
                                 (StringBuilder) mStringPool.remove(poolSize - 1)
                                 : new StringBuilder(getApproxMaxWordLength());
                         sb.setLength(0);
-                        sb.append(mBigramSuggestions.get(i));
+                        sb.append(bg);
+                        mPriorities[count] = Math.min(255, 190 + mBigramPriorities[i] / 2);
                         mSuggestions.add(count++, sb);
-                        if (count > mPrefMaxSuggestions) break;
                     }
                 }
             }
@@ -566,6 +574,22 @@ public class Suggest implements Dictionary.WordCallback {
 
     public Dictionary getMainDictionary() {
         return mMainDict;
+    }
+
+    public List<CharSequence> getNextWordPredictions(CharSequence prevWord, boolean isPersian, int maxCount) {
+        if (mMainDict instanceof FastDictionary) {
+            List<String> preds = ((FastDictionary) mMainDict).getNextWordPredictions(prevWord, isPersian, maxCount);
+            if (!preds.isEmpty()) {
+                return new ArrayList<CharSequence>(preds);
+            }
+        }
+        return new ArrayList<CharSequence>(0);
+    }
+
+    public void learnBigram(CharSequence prevWord, CharSequence word) {
+        if (mMainDict instanceof FastDictionary) {
+            ((FastDictionary) mMainDict).learnBigram(prevWord, word);
+        }
     }
     
     private void collectGarbage(ArrayList<CharSequence> suggestions, int prefMaxSuggestions) {

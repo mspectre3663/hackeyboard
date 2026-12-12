@@ -619,24 +619,40 @@ public class Keyboard {
         }
 
         public Keyboard getPopupKeyboard(Context context, int padding) {
-            if (popupCharacters == null) {
-                if (popupResId != 0) {
-                    return new Keyboard(context, keyboard.mDefaultHeight, popupResId);
-                } else {
-                    if (modifier) return null; // Space, Return etc.
-                }
+            Resources res = context.getResources();
+            android.content.res.Configuration conf = res != null ? res.getConfiguration() : null;
+            Locale targetLocale = (LatinIME.sKeyboardSettings != null) ? LatinIME.sKeyboardSettings.inputLocale : null;
+            Locale savedLocale = (conf != null) ? conf.locale : null;
+            boolean switchedLocale = (conf != null && targetLocale != null && !targetLocale.equals(savedLocale));
+            if (switchedLocale) {
+                conf.locale = targetLocale;
+                res.updateConfiguration(conf, null);
             }
+            try {
+                if (popupCharacters == null) {
+                    if (popupResId != 0) {
+                        return new Keyboard(context, keyboard.mDefaultHeight, popupResId);
+                    } else {
+                        if (modifier) return null; // Space, Return etc.
+                    }
+                }
 
-            if ((LatinIME.sKeyboardSettings.popupKeyboardFlags & POPUP_DISABLE) != 0) return null;
+                if ((LatinIME.sKeyboardSettings.popupKeyboardFlags & POPUP_DISABLE) != 0) return null;
 
-            String popup = getPopupKeyboardContent(keyboard.isShiftCaps(), keyboard.isShifted(isSimpleUppercase), true);
-            //Log.i(TAG, "getPopupKeyboard: popup='" + popup + "' for " + this);
-            if (popup.length() > 0) {
-                int resId = popupResId;
-                if (resId == 0) resId = R.xml.kbd_popup_template;
-                return new Keyboard(context, keyboard.mDefaultHeight, resId, popup, popupReversed, -1, padding);
-            } else {
-                return null;
+                String popup = getPopupKeyboardContent(keyboard.isShiftCaps(), keyboard.isShifted(isSimpleUppercase), true);
+                //Log.i(TAG, "getPopupKeyboard: popup='" + popup + "' for " + this);
+                if (popup.length() > 0) {
+                    int resId = popupResId;
+                    if (resId == 0) resId = R.xml.kbd_popup_template;
+                    return new Keyboard(context, keyboard.mDefaultHeight, resId, popup, popupReversed, -1, padding);
+                } else {
+                    return null;
+                }
+            } finally {
+                if (switchedLocale) {
+                    conf.locale = savedLocale;
+                    res.updateConfiguration(conf, null);
+                }
             }
         }
 

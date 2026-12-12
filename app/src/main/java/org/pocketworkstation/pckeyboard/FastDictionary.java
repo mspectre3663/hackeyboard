@@ -12,20 +12,23 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
- * High-performance spatial & fuzzy dictionary engine for Persian and English.
+ * High-performance spatial, fuzzy, and contextual dictionary engine for Persian and English.
  * Loads 100,000+ words per language from merged frequency files, deduplicates normalized forms,
- * and combines 2-char prefix buckets, touch-proximity expansion, and weighted spatial
- * Damerau-Levenshtein scoring to predict completions and auto-correct adjacent/omitted/extra/
- * transposed keystrokes in real time.
+ * tolerates ZWNJ (\u200C), fuses continuous touch coordinates with Damerau-Levenshtein scoring,
+ * rescues missed spaces ("سلامخوبی" -> "سلام خوبی"), upgrades missing Alef-Madda ("اسمان" -> "آسمان"),
+ * and provides curated + adaptive bigram next-word prediction.
  */
 public class FastDictionary extends Dictionary {
     private static final String TAG = "FastDictionary";
@@ -34,14 +37,84 @@ public class FastDictionary extends Dictionary {
     private static final String FILE_FA = "update_fa_merged.txt";
 
     private static final int MAX_RESULTS_TO_SEND = 20;
-    private static final int SINGLE_CHAR_BUCKET_LIMIT = 220;
-    private static final int TOP_WORDS_OMIT_FIRST_SCAN_LIMIT = 3500;
-    private static final int EXACT_BUCKET_SCAN_LIMIT = 450;
-    private static final int FUZZY_BUCKET_SCAN_LIMIT = 160;
-    private static final int DOUBLE_FUZZY_BUCKET_SCAN_LIMIT = 90;
+    private static final int SINGLE_CHAR_BUCKET_LIMIT = 240;
+    private static final int TOP_WORDS_OMIT_FIRST_SCAN_LIMIT = 4000;
+    private static final int EXACT_BUCKET_SCAN_LIMIT = 1000;
+    private static final int FUZZY_BUCKET_SCAN_LIMIT = 220;
+    private static final int DOUBLE_FUZZY_BUCKET_SCAN_LIMIT = 100;
 
     private static final int RARE_WORD_OVERRIDE_THRESHOLD = 800;
     private static final int OVERRIDE_FREQ_RATIO = 50;
+    private static final int MAX_LEARNED_BIGRAM_PREV_WORDS = 256;
+
+    private static final Map<String, String[]> STATIC_FA_BIGRAMS = new HashMap<String, String[]>();
+    private static final Map<String, String[]> STATIC_EN_BIGRAMS = new HashMap<String, String[]>();
+
+    static {
+        initStaticBigrams();
+    }
+
+    private static void initStaticBigrams() {
+        // Common Persian conversational bigrams
+        STATIC_FA_BIGRAMS.put("سلام", new String[] { "عزیزم", "خوبی", "دوستان", "علیکم", "صبح" });
+        STATIC_FA_BIGRAMS.put("صبح", new String[] { "بخیر", "شما", "زیبا" });
+        STATIC_FA_BIGRAMS.put("شب", new String[] { "بخیر", "خوش", "آرام" });
+        STATIC_FA_BIGRAMS.put("روز", new String[] { "بخیر", "خوش", "خوبی" });
+        STATIC_FA_BIGRAMS.put("عصر", new String[] { "بخیر", "شما" });
+        STATIC_FA_BIGRAMS.put("خسته", new String[] { "نباشید", "شدم", "هستم" });
+        STATIC_FA_BIGRAMS.put("ممنون", new String[] { "از", "شما", "که" });
+        STATIC_FA_BIGRAMS.put("مرسی", new String[] { "از", "شما", "عزیزم" });
+        STATIC_FA_BIGRAMS.put("خیلی", new String[] { "ممنون", "خوب", "زیبا", "خوشحالم" });
+        STATIC_FA_BIGRAMS.put("چطوری", new String[] { "خوبی", "رفیق" });
+        STATIC_FA_BIGRAMS.put("حالت", new String[] { "چطوره", "خوبه" });
+        STATIC_FA_BIGRAMS.put("حال", new String[] { "شما", "حاضر", "من" });
+        STATIC_FA_BIGRAMS.put("ببخشید", new String[] { "میشه", "ولی", "که" });
+        STATIC_FA_BIGRAMS.put("لطفا", new String[] { "بهم", "این", "بگو" });
+        STATIC_FA_BIGRAMS.put("خدا", new String[] { "حافظ", "شکر", "نگهدار" });
+        STATIC_FA_BIGRAMS.put("خداحافظ", new String[] { "مراقب", "تا" });
+        STATIC_FA_BIGRAMS.put("مراقب", new String[] { "خودت", "باش" });
+        STATIC_FA_BIGRAMS.put("دوست", new String[] { "دارم", "عزیز", "خوب" });
+        STATIC_FA_BIGRAMS.put("تولدت", new String[] { "مبارک" });
+        STATIC_FA_BIGRAMS.put("عید", new String[] { "مبارک", "شما" });
+        STATIC_FA_BIGRAMS.put("کار", new String[] { "میکنی", "دارم", "خوب" });
+        STATIC_FA_BIGRAMS.put("چیکار", new String[] { "میکنی", "کنم" });
+        STATIC_FA_BIGRAMS.put("کجا", new String[] { "هستی", "میری", "بودی" });
+        STATIC_FA_BIGRAMS.put("کی", new String[] { "میای", "میاد", "بود" });
+        STATIC_FA_BIGRAMS.put("من", new String[] { "هم", "به", "دارم", "میخوام" });
+        STATIC_FA_BIGRAMS.put("تو", new String[] { "هم", "خوبی", "چطوری" });
+        STATIC_FA_BIGRAMS.put("شما", new String[] { "چطورید", "خوبید", "هم" });
+        STATIC_FA_BIGRAMS.put("به", new String[] { "نام", "نظر", "شما", "من" });
+        STATIC_FA_BIGRAMS.put("از", new String[] { "شما", "این", "من", "کجا" });
+        STATIC_FA_BIGRAMS.put("در", new String[] { "مورد", "حال", "این", "واقع" });
+        STATIC_FA_BIGRAMS.put("برای", new String[] { "اینکه", "شما", "من", "همه" });
+        STATIC_FA_BIGRAMS.put("امیدوارم", new String[] { "حالت", "که", "همیشه" });
+        STATIC_FA_BIGRAMS.put("موفق", new String[] { "باشید", "باشی" });
+
+        // Common English conversational bigrams
+        STATIC_EN_BIGRAMS.put("thank", new String[] { "you", "god" });
+        STATIC_EN_BIGRAMS.put("thanks", new String[] { "for", "a", "so" });
+        STATIC_EN_BIGRAMS.put("how", new String[] { "are", "is", "do", "to", "about", "much" });
+        STATIC_EN_BIGRAMS.put("are", new String[] { "you", "we", "they" });
+        STATIC_EN_BIGRAMS.put("good", new String[] { "morning", "night", "luck", "job", "idea" });
+        STATIC_EN_BIGRAMS.put("i", new String[] { "am", "have", "love", "think", "want", "will" });
+        STATIC_EN_BIGRAMS.put("i'm", new String[] { "sorry", "good", "fine", "sure" });
+        STATIC_EN_BIGRAMS.put("you", new String[] { "are", "can", "have", "know", "want" });
+        STATIC_EN_BIGRAMS.put("see", new String[] { "you", "what", "if" });
+        STATIC_EN_BIGRAMS.put("nice", new String[] { "to", "day", "work" });
+        STATIC_EN_BIGRAMS.put("have", new String[] { "a", "you", "to", "been" });
+        STATIC_EN_BIGRAMS.put("want", new String[] { "to", "you", "some" });
+        STATIC_EN_BIGRAMS.put("going", new String[] { "to", "home", "well" });
+        STATIC_EN_BIGRAMS.put("what", new String[] { "is", "are", "do", "about", "time" });
+        STATIC_EN_BIGRAMS.put("where", new String[] { "are", "is", "do" });
+        STATIC_EN_BIGRAMS.put("happy", new String[] { "birthday", "new", "to" });
+        STATIC_EN_BIGRAMS.put("please", new String[] { "let", "help", "send" });
+        STATIC_EN_BIGRAMS.put("looking", new String[] { "forward", "for", "at" });
+        STATIC_EN_BIGRAMS.put("let", new String[] { "me", "us", "know" });
+        STATIC_EN_BIGRAMS.put("talk", new String[] { "to", "soon" });
+        STATIC_EN_BIGRAMS.put("on", new String[] { "the", "my", "your" });
+        STATIC_EN_BIGRAMS.put("in", new String[] { "the", "a", "my" });
+        STATIC_EN_BIGRAMS.put("for", new String[] { "the", "you", "me" });
+    }
 
     private static class LangDict {
         String[] words;
@@ -64,18 +137,23 @@ public class FastDictionary extends Dictionary {
         final int score;
         final int prefixMatchedLen;
         final boolean isPrefixCompletion;
+        final float fullEditCost;
 
-        ScoredCandidate(int wordIdx, String word, int score, int prefixMatchedLen, boolean isPrefixCompletion) {
+        ScoredCandidate(int wordIdx, String word, int score, int prefixMatchedLen,
+                boolean isPrefixCompletion, float fullEditCost) {
             this.wordIdx = wordIdx;
             this.word = word;
             this.score = score;
             this.prefixMatchedLen = prefixMatchedLen;
             this.isPrefixCompletion = isPrefixCompletion;
+            this.fullEditCost = fullEditCost;
         }
     }
 
     private final LangDict mDictEn = new LangDict();
     private final LangDict mDictFa = new LangDict();
+    private final ConcurrentHashMap<String, LinkedHashMap<String, Integer>> mLearnedBigrams =
+            new ConcurrentHashMap<String, LinkedHashMap<String, Integer>>();
 
     private final Context mContext;
     private final ExecutorService mExecutor = Executors.newFixedThreadPool(2);
@@ -155,6 +233,12 @@ public class FastDictionary extends Dictionary {
                 }
 
                 if (word.isEmpty()) continue;
+                // Filter out isolated punctuation / diacritic / digit / trailing-punctuation corpus tokens
+                char firstCh = word.charAt(0);
+                char lastCh = word.charAt(word.length() - 1);
+                if (!Character.isLetter(firstCh) || !Character.isLetter(lastCh)) {
+                    continue;
+                }
 
                 // Deduplicate normalized entries, retaining the highest-frequency occurrence
                 if (dict.wordIndexMap.containsKey(word)) {
@@ -273,6 +357,10 @@ public class FastDictionary extends Dictionary {
             collectSingleCharCandidates(dict, query, isPersian, smartTouch, seenWordIndices, results);
         } else {
             collectMultiCharCandidates(dict, composer, query, isPersian, smartTouch, seenWordIndices, results);
+            // Missed-space split rescue (e.g., "سلامخوبی" -> "سلام خوبی", "thankyou" -> "thank you")
+            if (queryLen >= 5) {
+                tryAddSpaceSplitCandidates(dict, query, isPersian, results);
+            }
         }
 
         if (results.isEmpty()) {
@@ -287,6 +375,7 @@ public class FastDictionary extends Dictionary {
             }
         });
 
+        String queryNoZwnj = isPersian ? normalizePersianWithoutZwnj(query) : query;
         float zwnjAccumPrior = 0f;
         int sent = 0;
         for (int i = 0; i < results.size() && sent < MAX_RESULTS_TO_SEND; i++) {
@@ -294,7 +383,8 @@ public class FastDictionary extends Dictionary {
             String candidate = cand.word;
 
             // Keep exact typed word out so Suggest slot 0 remains typedWord and slot 1 is #1 suggestion
-            if (!candidate.equals(rawQuery) && !candidate.equals(query)) {
+            boolean sameAsTyped = candidate.equals(rawQuery) || candidate.equals(query);
+            if (!sameAsTyped) {
                 String displayWord = candidate;
                 if (isAllUpper) {
                     displayWord = candidate.toUpperCase();
@@ -324,6 +414,128 @@ public class FastDictionary extends Dictionary {
             }
         }
         smartTouch.setZwnjPrior(zwnjAccumPrior);
+    }
+
+    @Override
+    public void getBigrams(WordComposer composer, CharSequence previousWord,
+            WordCallback callback, int[] nextLettersFrequencies) {
+        if (previousWord == null || callback == null) return;
+        String rawPrev = previousWord.toString().trim();
+        if (rawPrev.isEmpty()) return;
+
+        boolean isPersian = FontUtils.containsPersian(rawPrev);
+        if (!isPersian && LatinIME.sKeyboardSettings != null
+                && FontUtils.isPersianLocale(LatinIME.sKeyboardSettings.inputLocale)) {
+            isPersian = true;
+        }
+
+        List<String> predictions = getNextWordPredictions(rawPrev, isPersian, 12);
+        if (predictions.isEmpty()) return;
+
+        char typedFirst = (composer != null && composer.size() > 0)
+                ? normalizeCharForKey(composer.getTypedWord().charAt(0), isPersian) : 0;
+
+        int rank = 0;
+        for (String nextWord : predictions) {
+            int bigramFreq = Math.max(45, Suggest.MAXIMUM_BIGRAM_FREQUENCY - rank * 12);
+            char firstChar = nextWord.charAt(0);
+            if (typedFirst == 0 || normalizeCharForKey(firstChar, isPersian) == typedFirst
+                    || SmartTouchEngine.getInstance().isSpatiallyClose(typedFirst, firstChar, isPersian)) {
+                char[] chars = nextWord.toCharArray();
+                callback.addWord(chars, 0, chars.length, bigramFreq, Suggest.DIC_MAIN, DataType.BIGRAM);
+            }
+            if (nextLettersFrequencies != null && firstChar < nextLettersFrequencies.length) {
+                int boost = Math.max(12, 48 - rank * 6);
+                nextLettersFrequencies[firstChar] = Math.min(255, nextLettersFrequencies[firstChar] + boost);
+            }
+            rank++;
+        }
+    }
+
+    /**
+     * Returns contextual next-word predictions following {@code prevWord} using both
+     * user-learned bigrams and curated conversational bigrams.
+     */
+    public List<String> getNextWordPredictions(CharSequence prevWord, boolean isPersian, int maxCount) {
+        if (prevWord == null || maxCount <= 0) return Collections.emptyList();
+        String raw = prevWord.toString().trim();
+        if (raw.isEmpty()) return Collections.emptyList();
+
+        boolean persian = isPersian || FontUtils.containsPersian(raw);
+        String key = persian ? normalizePersianWithoutZwnj(raw) : raw.toLowerCase();
+        if (key.isEmpty()) return Collections.emptyList();
+
+        LinkedHashSet<String> out = new LinkedHashSet<String>();
+
+        // 1. Learned personal bigrams (sorted by highest count first)
+        LinkedHashMap<String, Integer> learned = mLearnedBigrams.get(key);
+        if (learned != null && !learned.isEmpty()) {
+            List<Map.Entry<String, Integer>> sorted =
+                    new ArrayList<Map.Entry<String, Integer>>(learned.entrySet());
+            Collections.sort(sorted, new Comparator<Map.Entry<String, Integer>>() {
+                @Override
+                public int compare(Map.Entry<String, Integer> a, Map.Entry<String, Integer> b) {
+                    return Integer.compare(b.getValue(), a.getValue());
+                }
+            });
+            for (Map.Entry<String, Integer> e : sorted) {
+                out.add(e.getKey());
+                if (out.size() >= maxCount) break;
+            }
+        }
+
+        // 2. Curated static bigrams
+        if (out.size() < maxCount) {
+            String[] statics = persian ? STATIC_FA_BIGRAMS.get(key) : STATIC_EN_BIGRAMS.get(key);
+            if (statics == null && persian) {
+                statics = STATIC_FA_BIGRAMS.get(normalizePersian(raw));
+            }
+            if (statics != null) {
+                for (String w : statics) {
+                    out.add(w);
+                    if (out.size() >= maxCount) break;
+                }
+            }
+        }
+
+        return new ArrayList<String>(out);
+    }
+
+    /**
+     * Records an observed consecutive word pair to adapt predictions to the user's phrasing style.
+     */
+    public void learnBigram(CharSequence prevWord, CharSequence word) {
+        if (prevWord == null || word == null) return;
+        String p = prevWord.toString().trim();
+        String w = word.toString().trim();
+        if (p.isEmpty() || w.isEmpty() || p.length() > 24 || w.length() > 24) return;
+        if (w.indexOf(' ') >= 0 || !Character.isLetter(p.charAt(0)) || !Character.isLetter(w.charAt(0))) {
+            return;
+        }
+
+        boolean persian = FontUtils.containsPersian(w) || FontUtils.containsPersian(p);
+        String pKey = persian ? normalizePersianWithoutZwnj(p) : p.toLowerCase();
+        String wVal = persian ? normalizePersian(w) : w.toLowerCase();
+        if (pKey.isEmpty() || wVal.isEmpty() || pKey.equals(wVal)) return;
+
+        if (mLearnedBigrams.size() >= MAX_LEARNED_BIGRAM_PREV_WORDS && !mLearnedBigrams.containsKey(pKey)) {
+            return;
+        }
+        LinkedHashMap<String, Integer> map = mLearnedBigrams.get(pKey);
+        if (map == null) {
+            map = new LinkedHashMap<String, Integer>();
+            LinkedHashMap<String, Integer> prev = mLearnedBigrams.putIfAbsent(pKey, map);
+            if (prev != null) map = prev;
+        }
+        synchronized (map) {
+            Integer cur = map.get(wVal);
+            int nextCount = (cur == null ? 1 : Math.min(500, cur + 1));
+            map.put(wVal, nextCount);
+            if (map.size() > 16) {
+                String oldestKey = map.keySet().iterator().next();
+                map.remove(oldestKey);
+            }
+        }
     }
 
     private void getWordsLegacy(LangDict dict, String rawQuery, String query, int queryLen,
@@ -378,7 +590,7 @@ public class FastDictionary extends Dictionary {
                 } else if (w.length() > 5) {
                     score -= (w.length() - 5) * 2;
                 }
-                out.add(new ScoredCandidate(wIdx, w, score, 1, w.length() > 1));
+                out.add(new ScoredCandidate(wIdx, w, score, 1, w.length() > 1, 99f));
             }
         }
 
@@ -386,7 +598,10 @@ public class FastDictionary extends Dictionary {
         for (char nc : adj) {
             int[] bucket = dict.singleCharBuckets.get(String.valueOf(nc));
             if (bucket == null) continue;
-            float subCost = substitutionCost(c0, nc, null, isPersian, smartTouch);
+            float subCost = substitutionCost(c0, nc, null,
+                    LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE,
+                    LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE,
+                    isPersian, smartTouch);
             int penalty = Math.round(subCost * 65f);
             int limit = Math.min(bucket.length, 30);
             for (int i = 0; i < limit; i++) {
@@ -395,7 +610,7 @@ public class FastDictionary extends Dictionary {
                 String w = dict.words[wIdx];
                 int score = dict.freqs[wIdx] - penalty;
                 if (score >= 45) {
-                    out.add(new ScoredCandidate(wIdx, w, score, 1, w.length() > 1));
+                    out.add(new ScoredCandidate(wIdx, w, score, 1, w.length() > 1, subCost));
                 }
             }
         }
@@ -406,25 +621,42 @@ public class FastDictionary extends Dictionary {
             ArrayList<ScoredCandidate> out) {
         final int L = query.length();
         final int[][] touchCodes = new int[L][];
-        if (composer.size() == L) {
+        final int[] touchXs = new int[L];
+        final int[] touchYs = new int[L];
+        final boolean hasComposer = (composer.size() == L);
+        if (hasComposer) {
             for (int i = 0; i < L; i++) {
                 touchCodes[i] = composer.getCodesAt(i);
+                touchXs[i] = composer.getTouchXAt(i);
+                touchYs[i] = composer.getTouchYAt(i);
+            }
+        } else {
+            for (int i = 0; i < L; i++) {
+                touchXs[i] = LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
+                touchYs[i] = LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
             }
         }
 
-        char q0 = query.charAt(0);
-        char q1 = query.charAt(1);
+        String searchQuery = isPersian ? normalizePersianWithoutZwnj(query) : query;
+        if (searchQuery.length() < 2) {
+            searchQuery = query;
+        }
+
+        char q0 = searchQuery.charAt(0);
+        char q1 = searchQuery.charAt(1);
 
         Set<String> exactAndNearBuckets = new LinkedHashSet<String>();
         Set<String> doubleFuzzyBuckets = new LinkedHashSet<String>();
 
-        // 1. Exact 2-char prefix
-        String exact2 = query.substring(0, 2);
+        // 1. Exact 2-char prefix (after stripping ZWNJ for indexing)
+        String exact2 = searchQuery.substring(0, 2);
         exactAndNearBuckets.add(exact2);
 
         // 2. Neighbors for char 0 and char 1
         char[] cands0 = collectNearbyChars(q0, touchCodes[0], isPersian, smartTouch, 7);
-        char[] cands1 = collectNearbyChars(q1, touchCodes[1], isPersian, smartTouch, 7);
+        int idx1InRaw = (query.length() > 1 && query.charAt(1) == '\u200C' && query.length() > 2) ? 2 : 1;
+        int[] tc1 = (idx1InRaw < touchCodes.length) ? touchCodes[idx1InRaw] : null;
+        char[] cands1 = collectNearbyChars(q1, tc1, isPersian, smartTouch, 7);
 
         for (char n1 : cands1) {
             exactAndNearBuckets.add(new String(new char[] { q0, n1 }));
@@ -432,13 +664,13 @@ public class FastDictionary extends Dictionary {
         for (char n0 : cands0) {
             exactAndNearBuckets.add(new String(new char[] { n0, q1 }));
         }
-        // 3. Transposition of first two characters (e.g., "hte" -> "the", "اسلم" -> "سالم")
+        // 3. Transposition of first two characters (e.g., "teh" -> "the", "اسلم" -> "سالم")
         if (q0 != q1) {
             exactAndNearBuckets.add(new String(new char[] { q1, q0 }));
         }
         // 4. Extra-char deletion at index 1 or index 0 (e.g., "سللام" -> "سلام")
-        if (L >= 3) {
-            char q2 = query.charAt(2);
+        if (searchQuery.length() >= 3) {
+            char q2 = searchQuery.charAt(2);
             exactAndNearBuckets.add(new String(new char[] { q0, q2 }));
             exactAndNearBuckets.add(new String(new char[] { q1, q2 }));
         }
@@ -455,10 +687,11 @@ public class FastDictionary extends Dictionary {
             }
         }
 
-        // Scan exact prefix bucket first with larger limit
+        // Scan exact prefix bucket deeply with pre-DP length/prefix guard beyond top 350
         int[] exactArr = dict.prefixBuckets.get(exact2);
         if (exactArr != null) {
-            scoreBucket(dict, exactArr, EXACT_BUCKET_SCAN_LIMIT, query, touchCodes, isPersian, smartTouch, seen, out);
+            scoreBucket(dict, exactArr, EXACT_BUCKET_SCAN_LIMIT, true, query, searchQuery,
+                    touchCodes, touchXs, touchYs, isPersian, smartTouch, seen, out);
         }
 
         // Scan single-edit / transposition / deletion buckets
@@ -466,7 +699,8 @@ public class FastDictionary extends Dictionary {
             if (bKey.equals(exact2)) continue;
             int[] arr = dict.prefixBuckets.get(bKey);
             if (arr != null) {
-                scoreBucket(dict, arr, FUZZY_BUCKET_SCAN_LIMIT, query, touchCodes, isPersian, smartTouch, seen, out);
+                scoreBucket(dict, arr, FUZZY_BUCKET_SCAN_LIMIT, false, query, searchQuery,
+                        touchCodes, touchXs, touchYs, isPersian, smartTouch, seen, out);
             }
         }
 
@@ -474,39 +708,123 @@ public class FastDictionary extends Dictionary {
         for (String bKey : doubleFuzzyBuckets) {
             int[] arr = dict.prefixBuckets.get(bKey);
             if (arr != null) {
-                scoreBucket(dict, arr, DOUBLE_FUZZY_BUCKET_SCAN_LIMIT, query, touchCodes, isPersian, smartTouch, seen, out);
+                scoreBucket(dict, arr, DOUBLE_FUZZY_BUCKET_SCAN_LIMIT, false, query, searchQuery,
+                        touchCodes, touchXs, touchYs, isPersian, smartTouch, seen, out);
             }
         }
 
         // 6. Single-char bucket for omitted 2nd letter (e.g. "سام" -> "سلام")
         int[] singleArr = dict.singleCharBuckets.get(String.valueOf(q0));
         if (singleArr != null) {
-            scoreBucket(dict, singleArr, SINGLE_CHAR_BUCKET_LIMIT, query, touchCodes, isPersian, smartTouch, seen, out);
+            scoreBucket(dict, singleArr, SINGLE_CHAR_BUCKET_LIMIT, false, query, searchQuery,
+                    touchCodes, touchXs, touchYs, isPersian, smartTouch, seen, out);
         }
 
         // 7. Top frequent words scan for omitted 1st letter (e.g. "لام" -> "سلام")
-        if (L >= 3) {
+        if (searchQuery.length() >= 3) {
             int scanTop = Math.min(dict.totalWords, TOP_WORDS_OMIT_FIRST_SCAN_LIMIT);
             for (int wIdx = 0; wIdx < scanTop; wIdx++) {
                 String w = dict.words[wIdx];
                 int wLen = w.length();
-                if (wLen < L || wLen > L + 1) continue;
+                if (wLen < searchQuery.length() || wLen > searchQuery.length() + 1) continue;
                 if (w.charAt(0) == q0) continue; // Already handled by buckets above
                 char w1 = w.charAt(1);
                 if (w1 == q0 || smartTouch.isSpatiallyClose(w1, q0, isPersian)) {
                     if (seen.add(wIdx)) {
-                        evaluateAndAddCandidate(dict, wIdx, w, query, touchCodes, isPersian, smartTouch, out);
+                        evaluateAndAddCandidate(dict, wIdx, w, query, searchQuery,
+                                touchCodes, touchXs, touchYs, isPersian, smartTouch, out);
                     }
                 }
             }
         }
     }
 
+    /**
+     * Detects missed spacebar taps between two common words (e.g., "سلامخوبی" -> "سلام خوبی",
+     * "thankyou" -> "thank you") or an accidental bottom-row key instead of spacebar.
+     */
+    private void tryAddSpaceSplitCandidates(LangDict dict, String query, boolean isPersian,
+            ArrayList<ScoredCandidate> out) {
+        String clean = isPersian ? normalizePersianWithoutZwnj(query) : query;
+        final int L = clean.length();
+        if (L < 5 || L > 22) return;
+
+        // Only split if typed string is NOT already a dominant single word in dictionary
+        Integer exactIdx = dict.wordIndexMap.get(clean);
+        int existingRaw = (exactIdx != null) ? dict.rawFreqs[exactIdx] : 0;
+        if (existingRaw >= 5000) {
+            return;
+        }
+
+        // Do not split if a genuine close alternative single-word edit (<= 0.72, e.g. heloo->hello, اسمان->آسمان) exists
+        for (ScoredCandidate sc : out) {
+            if (!sc.isPrefixCompletion && !sc.word.equals(clean) && sc.fullEditCost <= 0.72f) {
+                return;
+            }
+        }
+
+        String bestPair = null;
+        int bestPairScore = 0;
+
+        for (int k = 2; k <= L - 2; k++) {
+            String left = clean.substring(0, k);
+            String right = clean.substring(k);
+            Integer idxL = dict.wordIndexMap.get(left);
+            Integer idxR = dict.wordIndexMap.get(right);
+            if (idxL != null && idxR != null) {
+                int rawL = dict.rawFreqs[idxL];
+                int rawR = dict.rawFreqs[idxR];
+                boolean leftStrong = (left.length() >= 3 && rawL >= 1000) || (left.length() == 2 && rawL >= 50000);
+                boolean rightStrong = (right.length() >= 3 && rawR >= 1000) || (right.length() == 2 && rawR >= 50000);
+                boolean dominatesMerged = (existingRaw == 0)
+                        || (rawL >= (long) existingRaw * 25L && rawR >= (long) existingRaw * 25L);
+                if (leftStrong && rightStrong && dominatesMerged && ((long) rawL + rawR) >= 4000L) {
+                    int score = (dict.freqs[idxL] + dict.freqs[idxR]) / 2 + 12;
+                    if (score > bestPairScore) {
+                        bestPairScore = score;
+                        bestPair = left + " " + right;
+                    }
+                }
+            }
+        }
+
+        // Also check 1 fat-finger bottom-row char instead of Space between two strong words
+        if (bestPair == null && existingRaw < 400 && L >= 7) {
+            for (int k = 3; k <= L - 4; k++) {
+                char mid = clean.charAt(k);
+                if (!isBottomRowSpaceAdjacent(mid, isPersian)) continue;
+                String left = clean.substring(0, k);
+                String right = clean.substring(k + 1);
+                Integer idxL = dict.wordIndexMap.get(left);
+                Integer idxR = dict.wordIndexMap.get(right);
+                if (idxL != null && idxR != null) {
+                    if (dict.rawFreqs[idxL] >= 2000 && dict.rawFreqs[idxR] >= 2000) {
+                        int score = (dict.freqs[idxL] + dict.freqs[idxR]) / 2 + 2;
+                        if (score > bestPairScore) {
+                            bestPairScore = score;
+                            bestPair = left + " " + right;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestPair != null && bestPairScore >= 135) {
+            out.add(new ScoredCandidate(-1, bestPair, bestPairScore, L, false, 0.80f));
+        }
+    }
+
+    private static boolean isBottomRowSpaceAdjacent(char c, boolean isPersian) {
+        if (isPersian) {
+            return c == 'پ' || c == 'و' || c == 'د' || c == 'ر' || c == 'ز' || c == 'ک' || c == 'ب';
+        }
+        return c == 'c' || c == 'v' || c == 'b' || c == 'n' || c == 'm';
+    }
+
     private char[] collectNearbyChars(char c, int[] touchCodes, boolean isPersian,
             SmartTouchEngine smartTouch, int maxCount) {
         ArrayList<Character> list = new ArrayList<Character>(maxCount + 4);
         if (isPersian) {
-            // Ensure Persian popup variants are always included
             if (c == 'ا') list.add('آ');
             else if (c == 'آ') list.add('ا');
             else if (c == 'ت') list.add('ث');
@@ -543,63 +861,85 @@ public class FastDictionary extends Dictionary {
         return out;
     }
 
-    private void scoreBucket(LangDict dict, int[] bucket, int maxScan, String query,
-            int[][] touchCodes, boolean isPersian, SmartTouchEngine smartTouch,
-            Set<Integer> seen, ArrayList<ScoredCandidate> out) {
+    private void scoreBucket(LangDict dict, int[] bucket, int maxScan, boolean exactBucketMode,
+            String query, String searchQuery, int[][] touchCodes, int[] touchXs, int[] touchYs,
+            boolean isPersian, SmartTouchEngine smartTouch, Set<Integer> seen,
+            ArrayList<ScoredCandidate> out) {
+        final int L = query.length();
+        final int Ls = searchQuery.length();
         int limit = Math.min(bucket.length, maxScan);
         for (int i = 0; i < limit; i++) {
             int wIdx = bucket[i];
             if (!seen.add(wIdx)) continue;
-            evaluateAndAddCandidate(dict, wIdx, dict.words[wIdx], query, touchCodes, isPersian, smartTouch, out);
+            String w = dict.words[wIdx];
+            if (exactBucketMode && i >= 350) {
+                int M = w.length();
+                if (Math.abs(M - Ls) > 2 && !(M > Ls && w.startsWith(searchQuery))) {
+                    continue;
+                }
+            }
+            evaluateAndAddCandidate(dict, wIdx, w, query, searchQuery,
+                    touchCodes, touchXs, touchYs, isPersian, smartTouch, out);
         }
     }
 
     private void evaluateAndAddCandidate(LangDict dict, int wIdx, String w, String query,
-            int[][] touchCodes, boolean isPersian, SmartTouchEngine smartTouch,
-            ArrayList<ScoredCandidate> out) {
+            String searchQuery, int[][] touchCodes, int[] touchXs, int[] touchYs,
+            boolean isPersian, SmartTouchEngine smartTouch, ArrayList<ScoredCandidate> out) {
         final int L = query.length();
+        final int Ls = searchQuery.length();
         final int M = w.length();
         final int baseFreq = dict.freqs[wIdx];
 
         int bestScore = Integer.MIN_VALUE;
-        int bestPrefixMatchedLen = L;
+        int bestPrefixMatchedLen = Ls;
         boolean bestIsPrefix = false;
+        float bestFullCost = 99f;
 
         // A. Full-word spatial Damerau-Levenshtein matching (for corrections & exact matches)
-        if (Math.abs(M - L) <= 2 && Math.max(L, M) <= 18) {
+        int maxLenDiff = (Ls >= 5) ? 2 : 1;
+        if (Math.abs(M - Ls) <= maxLenDiff && Math.max(L, M) <= 18) {
             float maxCost = (L <= 3) ? 1.05f : (L <= 5 ? 1.50f : 2.10f);
-            float fullCost = computeSpatialEditCost(query, w, M, touchCodes, isPersian, smartTouch);
+            float fullCost = computeSpatialEditCost(query, w, M, touchCodes, touchXs, touchYs,
+                    isPersian, smartTouch);
             if (fullCost <= maxCost) {
-                int s = baseFreq - Math.round(fullCost * 65.0f);
+                int s = baseFreq - Math.round(fullCost * 95.0f);
                 if (fullCost == 0.0f) {
                     s += 48;
-                } else if (M == L) {
-                    s += 6;
+                } else {
+                    if (fullCost <= 0.15f) {
+                        s += 24; // Same physical key variant (e.g. 'ا' vs 'آ')
+                    }
+                    if (M == Ls) {
+                        s += 6;
+                    }
                 }
                 if (s > bestScore) {
                     bestScore = s;
                     bestPrefixMatchedLen = M;
                     bestIsPrefix = false;
+                    bestFullCost = fullCost;
                 }
             }
         }
 
         // B. Prefix completion matching (for partial typing like "سل" -> "سلام", or "شل" -> "سلام")
-        if (M > L && M <= L + 6 && L <= 12) {
-            if (w.startsWith(query)) {
-                int lenPenalty = Math.max(0, (M - L - 2) * 3);
+        if (M > Ls && M <= Ls + 7 && Ls <= 12) {
+            if (w.startsWith(searchQuery)) {
+                int lenPenalty = Math.max(0, (M - Ls - 2) * 3);
                 int s = baseFreq + 24 - lenPenalty;
                 if (s > bestScore) {
                     bestScore = s;
-                    bestPrefixMatchedLen = L;
+                    bestPrefixMatchedLen = Ls;
                     bestIsPrefix = true;
                 }
-            } else if (L >= 2) {
-                // Fuzzy prefix: compare query against w[0..L] (and w[0..L+1] if missed char)
-                float prefixCost = computeSpatialEditCost(query, w, L, touchCodes, isPersian, smartTouch);
-                float maxPrefCost = (L <= 2) ? 0.45f : (L <= 4 ? 0.65f : 0.90f);
+            } else if (Ls >= 2 && L == Ls) {
+                // At 2 chars only same-key variants (e.g. "اب"->"آبی") fuzzy-complete; >=3 chars allow neighbor slips
+                float prefixCost = computeSpatialEditCost(query, w, L, touchCodes, touchXs, touchYs,
+                        isPersian, smartTouch);
+                float maxPrefCost = (Ls == 2) ? 0.20f : (L <= 4 ? 0.65f : 0.90f);
                 if (prefixCost <= maxPrefCost) {
-                    int s = baseFreq + 8 - Math.round(prefixCost * 65.0f) - Math.max(0, (M - L - 1) * 3);
+                    int s = baseFreq - Math.round(prefixCost * 95.0f) - Math.max(0, (M - L - 1) * 4);
                     if (s > bestScore) {
                         bestScore = s;
                         bestPrefixMatchedLen = L;
@@ -607,9 +947,10 @@ public class FastDictionary extends Dictionary {
                     }
                 }
                 if (L >= 3 && M > L + 1 && w.charAt(0) == query.charAt(0)) {
-                    float prefSkipCost = computeSpatialEditCost(query, w, L + 1, touchCodes, isPersian, smartTouch);
+                    float prefSkipCost = computeSpatialEditCost(query, w, L + 1, touchCodes, touchXs, touchYs,
+                            isPersian, smartTouch);
                     if (prefSkipCost <= 0.68f) {
-                        int s = baseFreq + 6 - Math.round(prefSkipCost * 65.0f) - Math.max(0, (M - (L + 1) - 1) * 3);
+                        int s = baseFreq - Math.round(prefSkipCost * 95.0f) - Math.max(0, (M - (L + 1) - 1) * 4);
                         if (s > bestScore) {
                             bestScore = s;
                             bestPrefixMatchedLen = L + 1;
@@ -621,7 +962,7 @@ public class FastDictionary extends Dictionary {
         }
 
         if (bestScore >= 35) {
-            out.add(new ScoredCandidate(wIdx, w, bestScore, bestPrefixMatchedLen, bestIsPrefix));
+            out.add(new ScoredCandidate(wIdx, w, bestScore, bestPrefixMatchedLen, bestIsPrefix, bestFullCost));
         }
     }
 
@@ -630,7 +971,8 @@ public class FastDictionary extends Dictionary {
      * {@code query} and {@code target[0..targetLen)}.
      */
     private float computeSpatialEditCost(String query, String target, int targetLen,
-            int[][] touchCodes, boolean isPersian, SmartTouchEngine smartTouch) {
+            int[][] touchCodes, int[] touchXs, int[] touchYs,
+            boolean isPersian, SmartTouchEngine smartTouch) {
         final int n = query.length();
         final int m = targetLen;
         if (n == 0) return m;
@@ -652,9 +994,13 @@ public class FastDictionary extends Dictionary {
         for (int i = 1; i <= n; i++) {
             char qc = query.charAt(i - 1);
             int[] tCodes = (touchCodes != null && (i - 1) < touchCodes.length) ? touchCodes[i - 1] : null;
+            int tx = (touchXs != null && (i - 1) < touchXs.length)
+                    ? touchXs[i - 1] : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
+            int ty = (touchYs != null && (i - 1) < touchYs.length)
+                    ? touchYs[i - 1] : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
             for (int j = 1; j <= m; j++) {
                 char wc = target.charAt(j - 1);
-                float sub = substitutionCost(qc, wc, tCodes, isPersian, smartTouch);
+                float sub = substitutionCost(qc, wc, tCodes, tx, ty, isPersian, smartTouch);
                 float cost = dp[i - 1][j - 1] + sub;
 
                 float del = dp[i - 1][j] + deletionCost(query, i - 1, isPersian, smartTouch);
@@ -675,27 +1021,42 @@ public class FastDictionary extends Dictionary {
         return dp[n][m];
     }
 
-    private float substitutionCost(char qChar, char wChar, int[] touchCodes,
+    private float substitutionCost(char qChar, char wChar, int[] touchCodes, int touchX, int touchY,
             boolean isPersian, SmartTouchEngine smartTouch) {
         if (qChar == wChar) return 0.0f;
-        if (isPersian && SmartTouchEngine.isVariantPair(qChar, wChar)) return 0.18f;
+        // Persian popup variants on the same key (e.g. 'ا' vs 'آ', 'ت' vs 'ث', 'ز' vs 'ژ')
+        if (isPersian && SmartTouchEngine.isVariantPair(qChar, wChar)) return 0.10f;
 
+        float continuousCost = smartTouch.getTouchSubstitutionCost(touchX, touchY, wChar, isPersian);
+
+        float proxRankCost = -1f;
         if (touchCodes != null) {
             for (int rank = 1; rank < Math.min(4, touchCodes.length); rank++) {
                 int code = touchCodes[rank];
                 if (code <= 32) continue;
                 char tc = isPersian ? normalizePersianChar((char) code) : Character.toLowerCase((char) code);
                 if (tc == wChar) {
-                    return 0.24f + (rank - 1) * 0.07f;
+                    proxRankCost = 0.24f + (rank - 1) * 0.07f;
+                    break;
                 }
             }
         }
 
+        if (continuousCost >= 0f && proxRankCost >= 0f) {
+            return 0.65f * continuousCost + 0.35f * proxRankCost;
+        }
+        if (continuousCost >= 0f) {
+            return continuousCost;
+        }
+        if (proxRankCost >= 0f) {
+            return proxRankCost;
+        }
+
         float dist = smartTouch.getKeyDistanceNorm(qChar, wChar, isPersian);
         if (dist <= 1.15f) {
-            return 0.22f + 0.14f * dist; // ~0.36 for directly adjacent
+            return 0.22f + 0.14f * dist;
         } else if (dist <= 1.55f) {
-            return 0.48f; // diagonal neighbor
+            return 0.58f;
         } else if (dist <= 2.30f) {
             return 0.85f;
         }
@@ -704,6 +1065,9 @@ public class FastDictionary extends Dictionary {
 
     private float insertionCost(String target, int j) {
         char c = target.charAt(j);
+        if (!Character.isLetter(c)) {
+            return 1.05f; // Punctuation insertion (e.g. '-' in "thank-you") should not beat missed space
+        }
         if (j > 0 && c == target.charAt(j - 1)) {
             return 0.26f; // omitted double letter (e.g. "helo" -> "hello")
         }
@@ -715,6 +1079,9 @@ public class FastDictionary extends Dictionary {
 
     private float deletionCost(String query, int i, boolean isPersian, SmartTouchEngine smartTouch) {
         char c = query.charAt(i);
+        if (c == '\u200C') {
+            return 0.08f; // ZWNJ omission tolerance against corpus
+        }
         if (i > 0 && c == query.charAt(i - 1)) {
             return 0.25f; // accidental double tap (e.g. "سللام" -> "سلام")
         }
@@ -732,17 +1099,35 @@ public class FastDictionary extends Dictionary {
 
     /**
      * Checks whether a valid but ultra-rare dictionary entry (e.g., "سلم"=10, "teh"=124,
-     * "yoy"=93, "helo"=580) should yield to a vastly more common close correction
-     * ("سلام"=52221, "the"=22.7M, "you"=28.7M, "hello"=405k).
+     * "yoy"=93, "helo"=580) or missing Alef-Madda spelling ("اسمان", "ادرس", "ایا", "اب")
+     * should yield to a vastly more common close correction.
      */
     public boolean shouldOverrideTypedWord(CharSequence typedWord, CharSequence topSuggestion) {
         if (typedWord == null || topSuggestion == null) return false;
         String typedStr = typedWord.toString();
         String topStr = topSuggestion.toString();
+        if (typedStr.length() < 2) return false;
+
+        // Missing Alef-Madda at start (e.g. "اب"->"آب", "ایا"->"آیا", "ادرس"->"آدرس", "اسمان"->"آسمان")
+        if (isAlefMaddaUpgrade(typedStr, topStr)) {
+            int typedRaw = getWordRawFreq(typedStr);
+            int topRaw = getWordRawFreq(topStr);
+            if (typedRaw <= 0) return true;
+            if (typedRaw < 1200 && topRaw >= (long) typedRaw * 6L) {
+                return true;
+            }
+        }
+
         if (typedStr.length() < 3) return false;
 
         int typedRaw = getWordRawFreq(typedStr);
         if (typedRaw <= 0) return true;
+
+        // Space-split rescue overriding rare concatenated corpus tokens when both halves dominate
+        if (typedRaw < 5000 && isDominantSpaceSplit(typedStr, topStr, typedRaw)) {
+            return true;
+        }
+
         if (typedRaw >= RARE_WORD_OVERRIDE_THRESHOLD) return false;
 
         int topRaw = getWordRawFreq(topStr);
@@ -754,6 +1139,33 @@ public class FastDictionary extends Dictionary {
         return topRaw >= (long) typedRaw * OVERRIDE_FREQ_RATIO;
     }
 
+    private static boolean isAlefMaddaUpgrade(String typedStr, String topStr) {
+        String a = normalizePersianWithoutZwnj(typedStr);
+        String b = normalizePersianWithoutZwnj(topStr);
+        if (a.length() < 2 || a.length() != b.length()) return false;
+        if (a.charAt(0) != 'ا' || b.charAt(0) != 'آ') return false;
+        return a.regionMatches(1, b, 1, a.length() - 1);
+    }
+
+    private boolean isDominantSpaceSplit(String typedStr, String topStr, int typedRaw) {
+        int sp = topStr.indexOf(' ');
+        if (sp <= 0 || sp >= topStr.length() - 1) return false;
+        String left = topStr.substring(0, sp);
+        String right = topStr.substring(sp + 1);
+        if (!typedStr.equalsIgnoreCase(left + right)) {
+            // Also allow bottom-row fat-finger char removed (length + 0)
+            if (typedStr.length() != topStr.length()) return false;
+            if (!typedStr.regionMatches(true, 0, left, 0, left.length())
+                    || !typedStr.regionMatches(true, left.length() + 1, right, 0, right.length())) {
+                return false;
+            }
+        }
+        if (typedRaw < 400) return true;
+        int rawL = getWordRawFreq(left);
+        int rawR = getWordRawFreq(right);
+        return rawL >= (long) typedRaw * 25L && rawR >= (long) typedRaw * 25L;
+    }
+
     public int getWordRawFreq(CharSequence word) {
         if (word == null || word.length() == 0) return 0;
         String w = word.toString();
@@ -762,6 +1174,9 @@ public class FastDictionary extends Dictionary {
         if (!dict.isLoaded) return 0;
         String key = isPersian ? normalizePersian(w) : w.toLowerCase();
         Integer idx = dict.wordIndexMap.get(key);
+        if (idx == null && isPersian) {
+            idx = dict.wordIndexMap.get(normalizePersianWithoutZwnj(w));
+        }
         if (idx == null || idx < 0 || idx >= dict.rawFreqs.length) return 0;
         return dict.rawFreqs[idx];
     }
@@ -773,7 +1188,12 @@ public class FastDictionary extends Dictionary {
         boolean isPersian = FontUtils.containsPersian(w);
         if (isPersian) {
             if (!mDictFa.isLoaded) return false;
-            return mDictFa.wordIndexMap.containsKey(normalizePersian(w));
+            String norm = normalizePersian(w);
+            if (!norm.isEmpty() && mDictFa.wordIndexMap.containsKey(norm)) {
+                return true;
+            }
+            String noZwnj = normalizePersianWithoutZwnj(w);
+            return !noZwnj.isEmpty() && mDictFa.wordIndexMap.containsKey(noZwnj);
         } else {
             if (!mDictEn.isLoaded) return false;
             return mDictEn.wordIndexMap.containsKey(w.toLowerCase());
@@ -782,6 +1202,10 @@ public class FastDictionary extends Dictionary {
 
     public int getSize() {
         return mDictFa.totalWords + mDictEn.totalWords;
+    }
+
+    private static char normalizeCharForKey(char c, boolean isPersian) {
+        return isPersian ? normalizePersianChar(c) : Character.toLowerCase(c);
     }
 
     private static char normalizePersianChar(char c) {
@@ -798,6 +1222,19 @@ public class FastDictionary extends Dictionary {
             default:
                 return c;
         }
+    }
+
+    public static String normalizePersianWithoutZwnj(String input) {
+        String s = normalizePersian(input);
+        if (s.indexOf('\u200C') < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\u200C') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     public static String normalizePersian(String input) {

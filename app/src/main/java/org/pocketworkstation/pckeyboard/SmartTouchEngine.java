@@ -1,5 +1,9 @@
 package org.pocketworkstation.pckeyboard;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.preference.PreferenceManager;
+
 import org.pocketworkstation.pckeyboard.Keyboard.Key;
 
 import java.util.ArrayList;
@@ -11,20 +15,27 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Bayesian spatial touch decoder, dynamic hit-target adapter, and keyboard-geometry
- * engine inspired by modern Gboard and iOS touch-model keyboards.
+ * Bayesian spatial touch decoder, continuous touch-to-word fusion scorer, dynamic hit-target
+ * adapter, and per-language keyboard-geometry engine inspired by modern Gboard and iOS
+ * touch-model keyboards.
  *
  * <p>Core capabilities:
  * <ul>
- *   <li>Live 2D spatial layout geometry map + static Persian/English QWERTY fallback</li>
- *   <li>Full-Unicode (including Persian 0x0600..0x06FF) next-letter language prior table</li>
+ *   <li>Live 2D spatial layout geometry map + static Persian/English QWERTY fallback (protected against non-alphabet symbol/phone layouts)</li>
+ *   <li>Full-Unicode (including Persian 0x0600..0x06FF) next-letter language prior table + ZWNJ support</li>
  *   <li>2D Gaussian spatial likelihood + bounded dynamic hitbox expansion on key borders</li>
- *   <li>Spacebar top-edge anti-misfire while composing words</li>
- *   <li>EMA personal thumb drift calibration learned from confirmed words</li>
+ *   <li>Continuous touch-coordinate substitution cost for word-level Bayesian auto-correction</li>
+ *   <li>Spacebar top-edge anti-misfire while composing on alphabet keyboards</li>
+ *   <li>Separate per-language (Persian / English) EMA personal thumb drift calibration with persistence</li>
  * </ul>
  */
 public class SmartTouchEngine {
     public static final int NEXT_LETTERS_ARRAY_SIZE = 2048;
+
+    private static final String PREF_FA_BIAS_X = "smart_touch_fa_bias_x";
+    private static final String PREF_FA_BIAS_Y = "smart_touch_fa_bias_y";
+    private static final String PREF_EN_BIAS_X = "smart_touch_en_bias_x";
+    private static final String PREF_EN_BIAS_Y = "smart_touch_en_bias_y";
 
     private static final float DEFAULT_THUMB_Y_BIAS = -0.04f;
     private static final float MAX_BIAS_RATIO = 0.14f;
@@ -77,12 +88,9 @@ public class SmartTouchEngine {
         // Persian layout from res/xml-fa/kbd_qwerty.xml
         String[] faRows = {
             "ضصقفغعهخحج",
-            "شیبلاـتنمچ".replace("ـ", ""), // placeholder removed below
+            "شسیبلاتنمچ",
             "ظطزردپوکگ"
         };
-        faRows[1] = "شیبلاتنمچ";
-        // Row 1 exact order: ش س ی ب ل ا ت ن م چ
-        faRows[1] = "شسیبلاتنمچ";
         for (int r = 0; r < faRows.length; r++) {
             String row = faRows[r];
             for (int c = 0; c < row.length(); c++) {
@@ -163,18 +171,28 @@ public class SmartTouchEngine {
     private volatile Map<Character, KeyGeometry> mLiveEnGeometry = STATIC_EN_GEOMETRY;
     private volatile Map<Character, char[]> mLiveFaAdj = STATIC_FA_ADJ;
     private volatile Map<Character, char[]> mLiveEnAdj = STATIC_EN_ADJ;
-    private volatile Map<Character, KeyGeometry> mCurrentLivePixels = Collections.emptyMap();
+    private volatile Map<Character, KeyGeometry> mFaLivePixels = Collections.emptyMap();
+    private volatile Map<Character, KeyGeometry> mEnLivePixels = Collections.emptyMap();
 
-    private volatile float mAvgKeyWidth = 100f;
-    private volatile float mAvgKeyHeight = 120f;
+    private volatile boolean mCurrentLayoutIsAlphabet = true;
+    private volatile boolean mCurrentLayoutIsPersian = false;
+
+    private volatile float mFaAvgKeyWidth = 100f;
+    private volatile float mFaAvgKeyHeight = 120f;
+    private volatile float mEnAvgKeyWidth = 100f;
+    private volatile float mEnAvgKeyHeight = 120f;
 
     private final float[] mNextPriors = new float[NEXT_LETTERS_ARRAY_SIZE];
     private volatile float mZwnjPrior = 0f;
     private volatile boolean mHasPriors = false;
 
-    // Personal EMA thumb drift calibration in key units
-    private volatile float mBiasXRatio = 0f;
-    private volatile float mBiasYRatio = 0f;
+    // Separate per-language personal EMA thumb drift calibration in key units
+    private volatile float mFaBiasXRatio = 0f;
+    private volatile float mFaBiasYRatio = 0f;
+    private volatile float mEnBiasXRatio = 0f;
+    private volatile float mEnBiasYRatio = 0f;
+    private volatile boolean mBiasesLoaded = false;
+    private int mLearnSampleCount = 0;
 
     private volatile Boolean mEnabledOverride = null;
 
@@ -195,8 +213,12 @@ public class SmartTouchEngine {
 
     public void resetForTest() {
         mEnabledOverride = null;
-        mBiasXRatio = 0f;
-        mBiasYRatio = 0f;
+        mFaBiasXRatio = 0f;
+        mFaBiasYRatio = 0f;
+        mEnBiasXRatio = 0f;
+        mEnBiasYRatio = 0f;
+        mBiasesLoaded = false;
+        mLearnSampleCount = 0;
         Arrays.fill(mNextPriors, 0f);
         mZwnjPrior = 0f;
         mHasPriors = false;
@@ -204,7 +226,37 @@ public class SmartTouchEngine {
         mLiveEnGeometry = STATIC_EN_GEOMETRY;
         mLiveFaAdj = STATIC_FA_ADJ;
         mLiveEnAdj = STATIC_EN_ADJ;
-        mCurrentLivePixels = Collections.emptyMap();
+        mFaLivePixels = Collections.emptyMap();
+        mEnLivePixels = Collections.emptyMap();
+        mCurrentLayoutIsAlphabet = true;
+        mCurrentLayoutIsPersian = false;
+    }
+
+    public void loadBiasesIfNeeded(Context context) {
+        if (mBiasesLoaded || context == null) return;
+        mBiasesLoaded = true;
+        try {
+            SharedPreferences sp = PreferenceManager.getDefaultSharedPreferences(context.getApplicationContext());
+            mFaBiasXRatio = clamp(sp.getFloat(PREF_FA_BIAS_X, 0f), -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+            mFaBiasYRatio = clamp(sp.getFloat(PREF_FA_BIAS_Y, 0f), -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+            mEnBiasXRatio = clamp(sp.getFloat(PREF_EN_BIAS_X, 0f), -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+            mEnBiasYRatio = clamp(sp.getFloat(PREF_EN_BIAS_Y, 0f), -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void persistBiases(Context context) {
+        if (context == null) return;
+        try {
+            SharedPreferences sp = PreferenceManager.getDefaultSharedPreferences(context.getApplicationContext());
+            sp.edit()
+                    .putFloat(PREF_FA_BIAS_X, mFaBiasXRatio)
+                    .putFloat(PREF_FA_BIAS_Y, mFaBiasYRatio)
+                    .putFloat(PREF_EN_BIAS_X, mEnBiasXRatio)
+                    .putFloat(PREF_EN_BIAS_Y, mEnBiasYRatio)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     public static char normalizeCharForLayout(int code) {
@@ -240,12 +292,16 @@ public class SmartTouchEngine {
     }
 
     /**
-     * Updates live spatial geometry when a main keyboard layout is loaded.
-     * Skips small mini-popup keyboards (< 20 keys).
+     * Updates live spatial geometry when a main alphabet keyboard layout is loaded.
+     * Protects letter geometry from being overwritten by symbol, phone, or mini-popup layouts.
      */
     public synchronized void updateLayout(Key[] keys, boolean isPersian) {
-        if (keys == null || keys.length < 20) return;
+        if (keys == null || keys.length < 20) {
+            mCurrentLayoutIsAlphabet = false;
+            return;
+        }
 
+        int letterCount = 0;
         float sumW = 0f;
         float sumH = 0f;
         int count = 0;
@@ -254,14 +310,30 @@ public class SmartTouchEngine {
                 sumW += Math.max(1, k.width);
                 sumH += Math.max(1, k.height);
                 count++;
+                if (Character.isLetter(k.codes[0])) {
+                    letterCount++;
+                }
             }
         }
-        if (count == 0) return;
+        if (count == 0 || letterCount < 18) {
+            // Non-alphabet keyboard (e.g. ?123 symbols or phone pad): preserve letter geometry!
+            mCurrentLayoutIsAlphabet = false;
+            updateNextLetterPriors(null);
+            return;
+        }
+
+        mCurrentLayoutIsAlphabet = true;
+        mCurrentLayoutIsPersian = isPersian;
 
         float avgW = sumW / count;
         float avgH = sumH / count;
-        mAvgKeyWidth = avgW;
-        mAvgKeyHeight = avgH;
+        if (isPersian) {
+            mFaAvgKeyWidth = avgW;
+            mFaAvgKeyHeight = avgH;
+        } else {
+            mEnAvgKeyWidth = avgW;
+            mEnAvgKeyHeight = avgH;
+        }
 
         Map<Character, KeyGeometry> newGeo = new HashMap<Character, KeyGeometry>();
         for (Key k : keys) {
@@ -286,25 +358,30 @@ public class SmartTouchEngine {
         }
 
         if (isPersian) {
-            // Preserve popup aliases if popupCharacters wasn't populated
             if (!newGeo.containsKey('آ')) putAlias(newGeo, 'آ', 'ا');
             if (!newGeo.containsKey('ث')) putAlias(newGeo, 'ث', 'ت');
             if (!newGeo.containsKey('ژ')) putAlias(newGeo, 'ژ', 'ز');
             if (!newGeo.containsKey('ذ')) putAlias(newGeo, 'ذ', 'د');
             if (!newGeo.containsKey('ئ')) putAlias(newGeo, 'ئ', 'ی');
             if (!newGeo.containsKey('ؤ')) putAlias(newGeo, 'ؤ', 'و');
+            if (!newGeo.containsKey('\u200C')) putAlias(newGeo, '\u200C', 'پ');
 
             Map<Character, char[]> adj = new HashMap<Character, char[]>();
             buildAdjacencyMap(newGeo, adj);
             mLiveFaGeometry = newGeo;
             mLiveFaAdj = adj;
+            mFaLivePixels = newGeo;
         } else {
             Map<Character, char[]> adj = new HashMap<Character, char[]>();
             buildAdjacencyMap(newGeo, adj);
             mLiveEnGeometry = newGeo;
             mLiveEnAdj = adj;
+            mEnLivePixels = newGeo;
         }
-        mCurrentLivePixels = newGeo;
+    }
+
+    public boolean isCurrentLayoutAlphabet() {
+        return mCurrentLayoutIsAlphabet;
     }
 
     public float getKeyDistanceNorm(char a, char b, boolean isPersian) {
@@ -327,6 +404,47 @@ public class SmartTouchEngine {
 
     public boolean isSpatiallyClose(char a, char b, boolean isPersian) {
         return getKeyDistanceNorm(a, b, isPersian) <= 1.55f;
+    }
+
+    /**
+     * Computes a continuous spatial edit substitution cost directly from recorded (touchX, touchY)
+     * coordinates to the candidate character {@code expectedChar}'s key center.
+     *
+     * @return cost in [0.10, 0.90], or -1f if touch coordinates or live pixel geometry are unavailable
+     */
+    public float getTouchSubstitutionCost(int touchX, int touchY, char expectedChar, boolean isPersian) {
+        if (!isEnabled()
+                || touchX == LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE
+                || touchY == LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE) {
+            return -1f;
+        }
+        Map<Character, KeyGeometry> pix = isPersian ? mFaLivePixels : mEnLivePixels;
+        if (pix.isEmpty()) return -1f;
+
+        char norm = normalizeCharForLayout(expectedChar);
+        KeyGeometry g = pix.get(norm);
+        if (g == null || g.rawWidth <= 0f || g.rawHeight <= 0f) return -1f;
+
+        float avgW = isPersian ? mFaAvgKeyWidth : mEnAvgKeyWidth;
+        float avgH = isPersian ? mFaAvgKeyHeight : mEnAvgKeyHeight;
+        float biasX = isPersian ? mFaBiasXRatio : mEnBiasXRatio;
+        float biasY = isPersian ? mFaBiasYRatio : mEnBiasYRatio;
+
+        float adjX = touchX - biasX * avgW;
+        float adjY = touchY - (biasY + DEFAULT_THUMB_Y_BIAS) * avgH;
+
+        float dx = (adjX - g.rawCenterX) / Math.max(1f, g.rawWidth * 0.5f);
+        float dy = (adjY - g.rawCenterY) / Math.max(1f, g.rawHeight * 0.5f);
+        float normDist = (float) Math.hypot(dx, dy);
+
+        if (normDist <= 1.0f) {
+            return 0.10f + 0.14f * normDist; // 0.10 .. 0.24
+        } else if (normDist <= 1.65f) {
+            return 0.24f + 0.20f * (normDist - 1.0f); // 0.24 .. 0.37
+        } else if (normDist <= 2.45f) {
+            return 0.37f + 0.30f * (normDist - 1.65f); // 0.37 .. 0.61
+        }
+        return -1f;
     }
 
     public char[] getAdjacentChars(char c, boolean isPersian, int maxCount) {
@@ -395,26 +513,45 @@ public class SmartTouchEngine {
     }
 
     /**
-     * Learns systematic personal thumb offset via bounded EMA from accepted words.
+     * Learns systematic personal thumb offset via bounded per-language EMA from accepted words.
      */
     public void learnFromWord(WordComposer composer, CharSequence committedWord) {
+        learnFromWord(null, composer, committedWord);
+    }
+
+    public void learnFromWord(Context context, WordComposer composer, CharSequence committedWord) {
         if (!isEnabled() || composer == null || committedWord == null) return;
         int len = Math.min(composer.size(), committedWord.length());
         if (len <= 0) return;
+        boolean wordIsPersian = FontUtils.containsPersian(committedWord) || mCurrentLayoutIsPersian;
+        boolean updated = false;
         for (int i = 0; i < len; i++) {
             int tx = composer.getTouchXAt(i);
             int ty = composer.getTouchYAt(i);
             if (tx != LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE
                     && ty != LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE) {
-                recordTouchSample(committedWord.charAt(i), tx, ty);
+                recordTouchSample(committedWord.charAt(i), tx, ty, wordIsPersian);
+                updated = true;
+            }
+        }
+        if (updated && context != null) {
+            mLearnSampleCount++;
+            if (mLearnSampleCount % 8 == 0) {
+                persistBiases(context);
             }
         }
     }
 
     public void recordTouchSample(int expectedChar, int rawX, int rawY) {
+        boolean isFa = (expectedChar >= 0x0600 && expectedChar <= 0x06FF) || mCurrentLayoutIsPersian;
+        recordTouchSample(expectedChar, rawX, rawY, isFa);
+    }
+
+    public void recordTouchSample(int expectedChar, int rawX, int rawY, boolean isPersian) {
         if (!isEnabled() || expectedChar <= 32) return;
         char nc = normalizeCharForLayout(expectedChar);
-        KeyGeometry g = mCurrentLivePixels.get(nc);
+        Map<Character, KeyGeometry> pix = isPersian ? mFaLivePixels : mEnLivePixels;
+        KeyGeometry g = pix.get(nc);
         if (g == null || g.rawWidth <= 0f || g.rawHeight <= 0f) return;
 
         float errX = (rawX - g.rawCenterX) / g.rawWidth;
@@ -423,18 +560,33 @@ public class SmartTouchEngine {
         // Ignore outliers (slides, wrong taps)
         if (Math.abs(errX) > 0.65f || Math.abs(errY) > 0.65f) return;
 
-        mBiasXRatio = clamp(mBiasXRatio * (1f - BIAS_EMA_ALPHA) + errX * BIAS_EMA_ALPHA,
-                -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
-        mBiasYRatio = clamp(mBiasYRatio * (1f - BIAS_EMA_ALPHA) + errY * BIAS_EMA_ALPHA,
-                -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+        if (isPersian) {
+            mFaBiasXRatio = clamp(mFaBiasXRatio * (1f - BIAS_EMA_ALPHA) + errX * BIAS_EMA_ALPHA,
+                    -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+            mFaBiasYRatio = clamp(mFaBiasYRatio * (1f - BIAS_EMA_ALPHA) + errY * BIAS_EMA_ALPHA,
+                    -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+        } else {
+            mEnBiasXRatio = clamp(mEnBiasXRatio * (1f - BIAS_EMA_ALPHA) + errX * BIAS_EMA_ALPHA,
+                    -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+            mEnBiasYRatio = clamp(mEnBiasYRatio * (1f - BIAS_EMA_ALPHA) + errY * BIAS_EMA_ALPHA,
+                    -MAX_BIAS_RATIO, MAX_BIAS_RATIO);
+        }
     }
 
     public float getBiasXRatio() {
-        return mBiasXRatio;
+        return mCurrentLayoutIsPersian ? mFaBiasXRatio : mEnBiasXRatio;
     }
 
     public float getBiasYRatio() {
-        return mBiasYRatio;
+        return mCurrentLayoutIsPersian ? mFaBiasYRatio : mEnBiasYRatio;
+    }
+
+    public float getBiasXRatio(boolean isPersian) {
+        return isPersian ? mFaBiasXRatio : mEnBiasXRatio;
+    }
+
+    public float getBiasYRatio(boolean isPersian) {
+        return isPersian ? mFaBiasYRatio : mEnBiasYRatio;
     }
 
     private static float clamp(float val, float min, float max) {
@@ -444,8 +596,6 @@ public class SmartTouchEngine {
     /**
      * Decodes a touch point into the most probable primary key index and fills {@code allKeys}
      * with surrounding candidate keycodes sorted by Bayesian spatial-linguistic score.
-     *
-     * @return key index in {@code keys}, or {@link LatinKeyboardBaseView#NOT_A_KEY} if none
      */
     public int detectKeyIndexAndNearbyCodes(Keyboard keyboard, Key[] keys,
             int touchX, int touchY, int[] nearestKeyIndices,
@@ -471,12 +621,13 @@ public class SmartTouchEngine {
             }
         }
 
-        // Preserve non-letter functional keys (Shift, Delete, Enter, Mode), except check Spacebar top edge
+        // Preserve non-letter functional keys (Shift, Delete, Enter, Mode), except check Spacebar top edge on alphabet layouts
         if (geometricIndex != LatinKeyboardBaseView.NOT_A_KEY) {
             Key geoKey = keys[geometricIndex];
             int primary = (geoKey.codes != null && geoKey.codes.length > 0) ? geoKey.codes[0] : 0;
             if (primary == LatinIME.ASCII_SPACE) {
-                if (mHasPriors && (touchY - geoKey.y) <= geoKey.height * 0.15f) {
+                if (mCurrentLayoutIsAlphabet && mHasPriors
+                        && (touchY - geoKey.y) <= geoKey.height * 0.15f) {
                     int rescued = findBottomRowLetterRescue(keys, nearestKeyIndices, touchX, touchY);
                     if (rescued != LatinKeyboardBaseView.NOT_A_KEY) {
                         fillAllKeysFromCandidate(keys, rescued, allKeys);
@@ -490,9 +641,13 @@ public class SmartTouchEngine {
             }
         }
 
-        // Bias-compensated coordinates
-        float adjX = touchX - mBiasXRatio * mAvgKeyWidth;
-        float adjY = touchY - (mBiasYRatio + DEFAULT_THUMB_Y_BIAS) * mAvgKeyHeight;
+        // Bias-compensated coordinates for active language
+        final float avgW = mCurrentLayoutIsPersian ? mFaAvgKeyWidth : mEnAvgKeyWidth;
+        final float avgH = mCurrentLayoutIsPersian ? mFaAvgKeyHeight : mEnAvgKeyHeight;
+        final float biasX = mCurrentLayoutIsPersian ? mFaBiasXRatio : mEnBiasXRatio;
+        final float biasY = mCurrentLayoutIsPersian ? mFaBiasYRatio : mEnBiasYRatio;
+        float adjX = touchX - biasX * avgW;
+        float adjY = touchY - (biasY + DEFAULT_THUMB_Y_BIAS) * avgH;
 
         int candCount = 0;
         int bestBayesIndex = LatinKeyboardBaseView.NOT_A_KEY;
@@ -534,7 +689,7 @@ public class SmartTouchEngine {
             }
 
             float spatialScore = -normDistSq * SPATIAL_WEIGHT;
-            float prior = getNextLetterPrior(key.codes[0]);
+            float prior = mCurrentLayoutIsAlphabet ? getNextLetterPrior(key.codes[0]) : 0f;
             float bayesScore = spatialScore + prior * PRIOR_WEIGHT;
 
             if (bayesScore > bestBayesScore) {
@@ -553,7 +708,6 @@ public class SmartTouchEngine {
 
         // Populate allKeys[] sorted by Bayesian score descending
         if (allKeys != null && candCount > 0) {
-            // Simple insertion sort for tiny N (<= 16)
             for (int i = 1; i < candCount; i++) {
                 int cIdx = mCandidateIndices[i];
                 float cScore = mCandidateScores[i];

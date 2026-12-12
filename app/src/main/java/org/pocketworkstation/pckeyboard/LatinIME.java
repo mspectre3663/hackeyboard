@@ -106,8 +106,7 @@ public class LatinIME extends InputMethodService implements
     private static final String PREF_QUICK_FIXES = "quick_fixes";
     private static final String PREF_SHOW_SUGGESTIONS = "show_suggestions";
     private static final String PREF_AUTO_COMPLETE = "auto_complete";
-    // private static final String PREF_BIGRAM_SUGGESTIONS =
-    // "bigram_suggestion";
+    private static final String PREF_BIGRAM_SUGGESTIONS = "bigram_suggestion";
     private static final String PREF_VOICE_MODE = "voice_mode";
 
     // The private IME option used to indicate that no microphone should be
@@ -193,8 +192,7 @@ public class LatinIME extends InputMethodService implements
     private boolean mJustAddedAutoSpace;
     private boolean mAutoCorrectEnabled;
     private boolean mReCorrectionEnabled;
-    // Bigram Suggestion is disabled in this version.
-    private final boolean mBigramSuggestionEnabled = false;
+    private boolean mBigramSuggestionEnabled = true;
     private boolean mAutoCorrectOn;
     // TODO move this state variable outside LatinIME
     private boolean mModCtrl;
@@ -241,6 +239,7 @@ public class LatinIME extends InputMethodService implements
     private boolean mVoiceOnPrimary;
     private int mOrientation;
     private List<CharSequence> mSuggestPuncList;
+    private List<CharSequence> mNextSuggestionsList;
     // Keep track of the last selection range to decide if we need to show word
     // alternatives
     private int mLastSelectionStart;
@@ -1341,6 +1340,8 @@ public class LatinIME extends InputMethodService implements
         }
 
         mKeyboardSwitcher.makeKeyboards(false);
+        SmartTouchEngine.getInstance().loadBiasesIfNeeded(this);
+        SmartTouchEngine.getInstance().updateNextLetterPriors(null);
 
         TextEntryState.newSession(this);
 
@@ -1525,6 +1526,7 @@ public class LatinIME extends InputMethodService implements
         hideClipboardNotepad();
         hideCodeSymbols();
         mIsShowingCodeSymbolsInStrip = false;
+        SmartTouchEngine.getInstance().updateNextLetterPriors(null);
         // Remove penging messages related to update suggestions
         mHandler.removeMessages(MSG_UPDATE_SUGGESTIONS);
         mHandler.removeMessages(MSG_UPDATE_OLD_SUGGESTIONS);
@@ -1592,8 +1594,12 @@ public class LatinIME extends InputMethodService implements
                         // Show the punctuation suggestions list if the current
                         // one is not
                         // and if not showing "Touch again to save".
+                        List<CharSequence> expectedIdle = (mNextSuggestionsList != null
+                                && !mNextSuggestionsList.isEmpty())
+                                ? mNextSuggestionsList : mSuggestPuncList;
                         if (mCandidateView != null
-                                && !mSuggestPuncList.equals(mCandidateView
+                                && expectedIdle != null
+                                && !expectedIdle.equals(mCandidateView
                                         .getSuggestions())
                                 && !mCandidateView
                                         .isShowingAddToDictionaryHint()) {
@@ -1648,6 +1654,7 @@ public class LatinIME extends InputMethodService implements
         }
         mWordToSuggestions.clear();
         mWordHistory.clear();
+        SmartTouchEngine.getInstance().updateNextLetterPriors(null);
         super.hideWindow();
         TextEntryState.endSession();
     }
@@ -1840,7 +1847,12 @@ public class LatinIME extends InputMethodService implements
                     TextEntryState.acceptedTyped(mComposing);
                 }
                 if (mSuggest != null && mSuggest.isValidWord(mComposing)) {
-                    SmartTouchEngine.getInstance().learnFromWord(mWord, mComposing);
+                    SmartTouchEngine.getInstance().learnFromWord(this, mWord, mComposing);
+                    if (inputConnection != null && mBigramSuggestionEnabled) {
+                        CharSequence prevWord = EditingUtil.getPreviousWord(
+                                inputConnection, mSentenceSeparators);
+                        mSuggest.learnBigram(prevWord, mComposing);
+                    }
                 }
                 addToDictionaries(mComposing,
                         AutoDictionary.FREQUENCY_FOR_TYPED);
@@ -3141,6 +3153,8 @@ public class LatinIME extends InputMethodService implements
                 || mCorrectionMode == Suggest.CORRECTION_FULL_BIGRAM) {
             correctionAvailable |= typedWordValid;
         }
+        // Never auto-replace an unknown 1-char letter on Spacebar (still keep strip predictions)
+        correctionAvailable &= (word.size() >= 2 || typedWordValid);
         // Don't auto-correct words with multiple capital letter
         correctionAvailable &= !word.isMostlyCaps();
         correctionAvailable &= !TextEntryState.isCorrecting();
@@ -3233,6 +3247,14 @@ public class LatinIME extends InputMethodService implements
             }
             return;
         }
+        if (!mPredicting && !correcting && mComposing.length() == 0 && ic != null) {
+            CharSequence before = ic.getTextBeforeCursor(1, 0);
+            if (before != null && before.length() > 0
+                    && !Character.isWhitespace(before.charAt(0))
+                    && !isWordSeparator(before.charAt(0))) {
+                ic.commitText(" ", 1);
+            }
+        }
         mJustAccepted = true;
         pickSuggestion(suggestion, correcting);
         // Add the word to the auto dictionary if it's not a known word
@@ -3299,7 +3321,11 @@ public class LatinIME extends InputMethodService implements
             rememberReplacedWord(suggestion);
             ic.commitText(suggestion, 1);
         }
-        SmartTouchEngine.getInstance().learnFromWord(mWord, suggestion);
+        SmartTouchEngine.getInstance().learnFromWord(this, mWord, suggestion);
+        if (!correcting && mSuggest != null && mBigramSuggestionEnabled && ic != null) {
+            CharSequence prevWord = EditingUtil.getPreviousWord(ic, mSentenceSeparators);
+            mSuggest.learnBigram(prevWord, suggestion);
+        }
         saveWordInHistory(suggestion);
         mPredicting = false;
         mCommittedLength = suggestion.length();
@@ -3385,7 +3411,47 @@ public class LatinIME extends InputMethodService implements
     }
 
     private void setNextSuggestions() {
-        setSuggestions(mSuggestPuncList, false, false, false);
+        List<CharSequence> combined = new ArrayList<CharSequence>();
+        if (mSuggest != null && mBigramSuggestionEnabled && isPredictionOn() && !mPredicting) {
+            CharSequence lastWord = getLastCompletedWordBeforeCursor(getCurrentInputConnection());
+            if (!TextUtils.isEmpty(lastWord)) {
+                boolean isPersian = FontUtils.containsPersian(lastWord)
+                        || (sKeyboardSettings != null
+                        && FontUtils.isPersianLocale(sKeyboardSettings.inputLocale));
+                List<CharSequence> bigrams = mSuggest.getNextWordPredictions(lastWord, isPersian, 3);
+                if (bigrams != null && !bigrams.isEmpty()) {
+                    combined.addAll(bigrams);
+                }
+            }
+        }
+        if (mSuggestPuncList != null) {
+            combined.addAll(mSuggestPuncList);
+        }
+        mNextSuggestionsList = combined;
+        setSuggestions(combined, false, false, false);
+    }
+
+    private CharSequence getLastCompletedWordBeforeCursor(InputConnection ic) {
+        if (ic == null) return null;
+        CharSequence before = ic.getTextBeforeCursor(28, 0);
+        if (before == null || before.length() == 0) return null;
+        int end = before.length();
+        while (end > 0 && Character.isWhitespace(before.charAt(end - 1))) {
+            end--;
+        }
+        if (end == 0) return null;
+        char lastChar = before.charAt(end - 1);
+        if ((mSentenceSeparators != null && mSentenceSeparators.indexOf(lastChar) >= 0)
+                || !Character.isLetter(lastChar)) {
+            return null;
+        }
+        int start = end;
+        while (start > 0 && !Character.isWhitespace(before.charAt(start - 1))) {
+            char ch = before.charAt(start - 1);
+            if (isWordSeparator(ch)) break;
+            start--;
+        }
+        return start < end ? before.subSequence(start, end) : null;
     }
 
     private void addToDictionaries(CharSequence suggestion, int frequencyDelta) {
@@ -4029,8 +4095,8 @@ public class LatinIME extends InputMethodService implements
         mAutoCorrectEnabled = sp.getBoolean(PREF_AUTO_COMPLETE, mResources
                 .getBoolean(R.bool.enable_autocorrect))
                 & mShowSuggestions;
-        // mBigramSuggestionEnabled = sp.getBoolean(
-        // PREF_BIGRAM_SUGGESTIONS, true) & mShowSuggestions;
+        mBigramSuggestionEnabled = sp.getBoolean(
+                PREF_BIGRAM_SUGGESTIONS, true) & mShowSuggestions;
         updateCorrectionMode();
         updateAutoTextEnabled(mResources.getConfiguration().locale);
         mLanguageSwitcher.loadLocales(sp);
