@@ -425,10 +425,31 @@ public class PointerTracker {
         mHandler.cancelKeyTimers();
         mHandler.cancelPopupPreview();
         showKeyPreviewAndUpdateKey(NOT_A_KEY);
+        final boolean wasSliding = mIsInSlidingKeyInput;
         mIsInSlidingKeyInput = false;
         sendSlideKeys();
         if (mKeyAlreadyProcessed)
             return;
+
+        // Compensate fast thumb release slip toward the next key on quick taps
+        if (SmartTouchEngine.getInstance().isEnabled() && !wasSliding && !mIsRepeatableKey) {
+            int startIdx = mKeyState.getKeyIndex();
+            Key startKey = getKey(startIdx);
+            long elapsed = eventTime - mKeyState.getDownTime();
+            if (startKey != null && !isSpaceKey(startIdx) && !isModifier()
+                    && elapsed >= 0 && elapsed < 160) {
+                int startX = mKeyState.getStartX();
+                int startY = mKeyState.getStartY();
+                int dx = x - startX;
+                int dy = y - startY;
+                float maxDrift = Math.max(24f, startKey.width * 0.78f);
+                if (dx * dx + dy * dy < maxDrift * maxDrift) {
+                    x = Math.round(0.68f * startX + 0.32f * x);
+                    y = Math.round(0.68f * startY + 0.32f * y);
+                }
+            }
+        }
+
         int keyIndex = mKeyState.onUpKey(x, y);
         if (isMinorMoveBounce(x, y, keyIndex)) {
             // Use previous fixed key index and coordinates.

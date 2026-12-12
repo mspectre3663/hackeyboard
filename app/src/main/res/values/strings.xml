@@ -1026,4 +1026,6 @@
     <string name="note_title_label">Note Title (optional):</string>
     <string name="note_content_label">Main Content (pasted into field):</string>
     <string name="error_empty_note_content">Please enter main content</string>
+    <string name="pref_smart_touch_title">Smart Touch &amp; Typo Correction</string>
+    <string name="pref_smart_touch_summary">Adapt key hit areas to expected letters, compensate thumb drift, and auto-correct typos</string>
 </resources>

@@ -1437,15 +1437,10 @@ public class LatinIME extends InputMethodService implements
                 mPredictionOnForMode = false;
                 mInputTypeNoAutoCorrect = true;
             }
-            // If it's not multiline and the autoCorrect flag is not set, then
-            // don't correct
-            if ((attribute.inputType & EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT) == 0
-                    && (attribute.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) == 0) {
-                mInputTypeNoAutoCorrect = true;
-            }
             if ((attribute.inputType & EditorInfo.TYPE_TEXT_FLAG_AUTO_COMPLETE) != 0) {
                 mPredictionOnForMode = false;
                 mCompletionOn = isFullscreenMode();
+                mInputTypeNoAutoCorrect = true;
             }
             break;
         default:
@@ -1843,6 +1838,9 @@ public class LatinIME extends InputMethodService implements
                     TextEntryState.manualTyped(mComposing);
                 } else {
                     TextEntryState.acceptedTyped(mComposing);
+                }
+                if (mSuggest != null && mSuggest.isValidWord(mComposing)) {
+                    SmartTouchEngine.getInstance().learnFromWord(mWord, mComposing);
                 }
                 addToDictionaries(mComposing,
                         AutoDictionary.FREQUENCY_FOR_TYPED);
@@ -2659,7 +2657,7 @@ public class LatinIME extends InputMethodService implements
             if (isWordSeparator(primaryCode)) {
                 handleSeparator(primaryCode);
             } else {
-                handleCharacter(primaryCode, keyCodes);
+                handleCharacter(primaryCode, keyCodes, x, y);
             }
             // Cancel the just reverted state
             mJustRevertedSeparator = null;
@@ -2869,6 +2867,12 @@ public class LatinIME extends InputMethodService implements
     }
 
     private void handleCharacter(int primaryCode, int[] keyCodes) {
+        handleCharacter(primaryCode, keyCodes,
+                LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE,
+                LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE);
+    }
+
+    private void handleCharacter(int primaryCode, int[] keyCodes, int x, int y) {
         if (mLastSelectionStart == mLastSelectionEnd
                 && TextEntryState.isCorrecting()) {
             abortCorrection(false);
@@ -2898,7 +2902,7 @@ public class LatinIME extends InputMethodService implements
                 mWord.setFirstCharCapitalized(true);
             }
             mComposing.append((char) primaryCode);
-            mWord.add(primaryCode, keyCodes);
+            mWord.add(primaryCode, keyCodes, x, y);
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) {
                 // If it's the first letter, make note of auto-caps state
@@ -3129,10 +3133,10 @@ public class LatinIME extends InputMethodService implements
                 && mSuggest.hasMinimalCorrection();
         // || mCorrectionMode == mSuggest.CORRECTION_FULL;
         CharSequence typedWord = word.getTypedWord();
-        // If we're in basic correct
-        boolean typedWordValid = mSuggest.isValidWord(typedWord)
-                || (preferCapitalization() && mSuggest.isValidWord(typedWord
-                        .toString().toLowerCase()));
+        // Check validity while letting ultra-rare typo collisions yield to dominant corrections
+        boolean typedWordValid = mSuggest.shouldConsiderTypedWordValid(typedWord, stringList)
+                || (preferCapitalization() && mSuggest.shouldConsiderTypedWordValid(
+                        typedWord.toString().toLowerCase(), stringList));
         if (mCorrectionMode == Suggest.CORRECTION_FULL
                 || mCorrectionMode == Suggest.CORRECTION_FULL_BIGRAM) {
             correctionAvailable |= typedWordValid;
@@ -3295,6 +3299,7 @@ public class LatinIME extends InputMethodService implements
             rememberReplacedWord(suggestion);
             ic.commitText(suggestion, 1);
         }
+        SmartTouchEngine.getInstance().learnFromWord(mWord, suggestion);
         saveWordInHistory(suggestion);
         mPredicting = false;
         mCommittedLength = suggestion.length();

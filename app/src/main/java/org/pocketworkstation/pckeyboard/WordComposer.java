@@ -26,6 +26,8 @@ public class WordComposer {
      * The list of unicode values for each keystroke (including surrounding keys)
      */
     private final ArrayList<int[]> mCodes;
+    private final ArrayList<Integer> mTouchXs;
+    private final ArrayList<Integer> mTouchYs;
     
     /**
      * The word chosen from the candidate list, until it is committed.
@@ -45,11 +47,15 @@ public class WordComposer {
 
     public WordComposer() {
         mCodes = new ArrayList<int[]>(12);
+        mTouchXs = new ArrayList<Integer>(12);
+        mTouchYs = new ArrayList<Integer>(12);
         mTypedWord = new StringBuilder(20);
     }
 
     WordComposer(WordComposer copy) {
         mCodes = new ArrayList<int[]>(copy.mCodes);
+        mTouchXs = new ArrayList<Integer>(copy.mTouchXs);
+        mTouchYs = new ArrayList<Integer>(copy.mTouchYs);
         mPreferredWord = copy.mPreferredWord;
         mTypedWord = new StringBuilder(copy.mTypedWord);
         mCapsCount = copy.mCapsCount;
@@ -62,6 +68,8 @@ public class WordComposer {
      */
     public void reset() {
         mCodes.clear();
+        mTouchXs.clear();
+        mTouchYs.clear();
         mIsFirstCharCapitalized = false;
         mPreferredWord = null;
         mTypedWord.setLength(0);
@@ -91,11 +99,28 @@ public class WordComposer {
      * @param codes the array of unicode values
      */
     public void add(int primaryCode, int[] codes) {
+        add(primaryCode, codes, LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE,
+                LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE);
+    }
+
+    public void add(int primaryCode, int[] codes, int touchX, int touchY) {
         mTypedWord.append((char) primaryCode);
         correctPrimaryJuxtapos(primaryCode, codes);
         correctCodesCase(codes);
         mCodes.add(codes);
+        mTouchXs.add(touchX);
+        mTouchYs.add(touchY);
         if (Character.isUpperCase((char) primaryCode)) mCapsCount++;
+    }
+
+    public int getTouchXAt(int index) {
+        return (index >= 0 && index < mTouchXs.size()) ? mTouchXs.get(index)
+                : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
+    }
+
+    public int getTouchYAt(int index) {
+        return (index >= 0 && index < mTouchYs.size()) ? mTouchYs.get(index)
+                : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
     }
 
     /**
@@ -128,6 +153,8 @@ public class WordComposer {
         final int codesSize = mCodes.size();
         if (codesSize > 0) {
             mCodes.remove(codesSize - 1);
+            if (!mTouchXs.isEmpty()) mTouchXs.remove(mTouchXs.size() - 1);
+            if (!mTouchYs.isEmpty()) mTouchYs.remove(mTouchYs.size() - 1);
             final int lastPos = mTypedWord.length() - 1;
             char last = mTypedWord.charAt(lastPos);
             mTypedWord.deleteCharAt(lastPos);

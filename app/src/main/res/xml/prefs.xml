@@ -253,6 +253,14 @@
             android:dependency="show_suggestions"
             />
 
+        <CheckBoxPreference
+            android:key="pref_smart_touch"
+            android:title="@string/pref_smart_touch_title"
+            android:summary="@string/pref_smart_touch_summary"
+            android:persistent="true"
+            android:defaultValue="true"
+            />
+
         <org.pocketworkstation.pckeyboard.AutoSummaryListPreference
             android:key="pref_max_suggestions"
             android:title="@string/title_max_suggestions"

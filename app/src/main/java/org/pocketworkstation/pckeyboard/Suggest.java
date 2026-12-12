@@ -86,12 +86,8 @@ public class Suggest implements Dictionary.WordCallback {
     private int[] mPriorities = new int[mPrefMaxSuggestions];
     private int[] mBigramPriorities = new int[PREF_MAX_BIGRAMS];
 
-    // Handle predictive correction for only the first 1280 characters for performance reasons
-    // If we support scripts that need latin characters beyond that, we should probably use some
-    // kind of a sparse array or language specific list with a mapping lookup table.
-    // 1280 is the size of the BASE_CHARS array in ExpandableDictionary, which is a basic set of
-    // latin characters.
-    private int[] mNextLettersFrequencies = new int[1280];
+    // Covers Latin + Arabic/Persian (0x0600..0x06FF) unicode ranges for next-letter probabilities
+    private int[] mNextLettersFrequencies = new int[SmartTouchEngine.NEXT_LETTERS_ARRAY_SIZE];
     private ArrayList<CharSequence> mSuggestions = new ArrayList<CharSequence>();
     ArrayList<CharSequence> mBigramSuggestions  = new ArrayList<CharSequence>();
     private ArrayList<CharSequence> mStringPool = new ArrayList<CharSequence>();
@@ -190,25 +186,35 @@ public class Suggest implements Dictionary.WordCallback {
         final int suggestionLength = suggestion.length();
         final int minLength = Math.min(originalLength, suggestionLength);
         if (minLength <= 2) return true;
-        int matching = 0;
-        int lessMatching = 0; // Count matches if we skip one character
-        int i;
-        for (i = 0; i < minLength; i++) {
+        final boolean isPersian = FontUtils.containsPersian(original) || FontUtils.containsPersian(suggestion);
+        final SmartTouchEngine smartTouch = SmartTouchEngine.getInstance();
+        final boolean smartOn = smartTouch.isEnabled();
+
+        float matching = 0f;
+        float lessMatching = 0f; // Count matches if we shift one character
+        for (int i = 0; i < minLength; i++) {
             final char origChar = ExpandableDictionary.toLowerCase(original.charAt(i));
-            if (origChar == ExpandableDictionary.toLowerCase(suggestion.charAt(i))) {
-                matching++;
-                lessMatching++;
+            final char suggChar = ExpandableDictionary.toLowerCase(suggestion.charAt(i));
+            if (origChar == suggChar) {
+                matching += 1.0f;
+                lessMatching += 1.0f;
             } else if (i + 1 < suggestionLength
                     && origChar == ExpandableDictionary.toLowerCase(suggestion.charAt(i + 1))) {
-                lessMatching++;
+                lessMatching += 1.0f;
+            } else if (i > 0
+                    && origChar == ExpandableDictionary.toLowerCase(suggestion.charAt(i - 1))) {
+                lessMatching += 1.0f;
+            } else if (smartOn && smartTouch.isSpatiallyClose(origChar, suggChar, isPersian)) {
+                matching += 0.75f;
+                lessMatching += 0.75f;
             }
         }
         matching = Math.max(matching, lessMatching);
 
         if (minLength <= 4) {
-            return matching >= 2;
+            return matching >= 1.8f;
         } else {
-            return matching > minLength / 2;
+            return matching > (minLength * 0.5f);
         }
     }
 
@@ -313,15 +319,19 @@ public class Suggest implements Dictionary.WordCallback {
             }
         }
         if (mOriginalWord != null) {
-            boolean alreadyContains = false;
-            for (CharSequence cs : mSuggestions) {
-                if (TextUtils.equals(cs, mOriginalWord)) {
-                    alreadyContains = true;
+            String origStr = mOriginalWord.toString();
+            int existingIdx = -1;
+            for (int idx = 0; idx < mSuggestions.size(); idx++) {
+                if (TextUtils.equals(mSuggestions.get(idx), origStr)) {
+                    existingIdx = idx;
                     break;
                 }
             }
-            if (!alreadyContains) {
-                mSuggestions.add(0, mOriginalWord.toString());
+            if (existingIdx > 0) {
+                mSuggestions.remove(existingIdx);
+                mSuggestions.add(0, origStr);
+            } else if (existingIdx < 0) {
+                mSuggestions.add(0, origStr);
             }
         }
         while (mSuggestions.size() > mPrefMaxSuggestions) {
@@ -524,6 +534,38 @@ public class Suggest implements Dictionary.WordCallback {
                 || (mUserDictionary != null && mUserDictionary.isValidWord(word))
                 || (mAutoDictionary != null && mAutoDictionary.isValidWord(word))
                 || (mContactsDictionary != null && mContactsDictionary.isValidWord(word));
+    }
+
+    /**
+     * Determines whether {@code typedWord} should block auto-correction when Space/punctuation is pressed.
+     * User/auto/contacts dictionary words are always preserved, while ultra-rare corpus noise
+     * (e.g., "سلم", "teh", "yoy", "helo") yields to high-frequency close corrections.
+     */
+    public boolean shouldConsiderTypedWordValid(final CharSequence typedWord,
+            final List<CharSequence> suggestions) {
+        if (typedWord == null || typedWord.length() == 0) {
+            return false;
+        }
+        if ((mUserDictionary != null && mUserDictionary.isValidWord(typedWord))
+                || (mAutoDictionary != null && mAutoDictionary.isValidWord(typedWord))
+                || (mContactsDictionary != null && mContactsDictionary.isValidWord(typedWord))) {
+            return true;
+        }
+        if (mMainDict == null || !mMainDict.isValidWord(typedWord)) {
+            return false;
+        }
+        if (SmartTouchEngine.getInstance().isEnabled()
+                && mMainDict instanceof FastDictionary
+                && suggestions != null && suggestions.size() > 1) {
+            if (((FastDictionary) mMainDict).shouldOverrideTypedWord(typedWord, suggestions.get(1))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public Dictionary getMainDictionary() {
+        return mMainDict;
     }
     
     private void collectGarbage(ArrayList<CharSequence> suggestions, int prefMaxSuggestions) {

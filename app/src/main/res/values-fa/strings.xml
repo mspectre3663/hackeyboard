@@ -167,4 +167,6 @@
     <string name="note_title_label">عنوان یادداشت (اختیاری):</string>
     <string name="note_content_label">متن اصلی (متنی که پیست می‌شود):</string>
     <string name="error_empty_note_content">لطفاً متن اصلی را وارد کنید</string>
+    <string name="pref_smart_touch_title">لمس هوشمند و تصحیح خودکار تایپ</string>
+    <string name="pref_smart_touch_summary">تنظیم هوشمند محدوده کلیدها (مشابه Gboard و آیفون) و تصحیح خودکار حروف اشتباه</string>
 </resources>

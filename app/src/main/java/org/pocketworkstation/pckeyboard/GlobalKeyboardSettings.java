@@ -64,6 +64,9 @@ public final class GlobalKeyboardSettings {
     //
     // Read by PointerTracker
     public int sendSlideKeys = 0;
+
+    // Read by SmartTouchEngine & FastDictionary
+    public boolean smartTouchEnabled = true;
     
     /* Updated by LatinIME */
     //
@@ -246,6 +249,12 @@ public final class GlobalKeyboardSettings {
         addBooleanPref("pref_shift_lock_modifiers", new BooleanPref() {
             public void set(boolean val) { shiftLockModifiers = val; }
             public boolean getDefault() { return res.getBoolean(R.bool.default_shift_lock_modifiers); }
+            public int getFlags() { return FLAG_PREF_NONE; }
+        });
+
+        addBooleanPref("pref_smart_touch", new BooleanPref() {
+            public void set(boolean val) { smartTouchEnabled = val; }
+            public boolean getDefault() { return true; }
             public int getFlags() { return FLAG_PREF_NONE; }
         });
 

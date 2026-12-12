@@ -32,16 +32,33 @@ class ProximityKeyDetector extends KeyDetector {
     }
 
     @Override
+    public Key[] setKeyboard(Keyboard keyboard, float correctionX, float correctionY) {
+        Key[] keys = super.setKeyboard(keyboard, correctionX, correctionY);
+        boolean isPersian = (keyboard instanceof LatinKeyboard)
+                && ((LatinKeyboard) keyboard).isPersianKeyboard();
+        SmartTouchEngine.getInstance().updateLayout(keys, isPersian);
+        return keys;
+    }
+
+    @Override
     public int getKeyIndexAndNearbyCodes(int x, int y, int[] allKeys) {
         final Key[] keys = getKeys();
         final int touchX = getTouchX(x);
         final int touchY = getTouchY(y);
+        final int[] nearestKeyIndices = mKeyboard.getNearestKeys(touchX, touchY);
+
+        SmartTouchEngine smartTouch = SmartTouchEngine.getInstance();
+        if (smartTouch.isEnabled()) {
+            return smartTouch.detectKeyIndexAndNearbyCodes(
+                    mKeyboard, keys, touchX, touchY, nearestKeyIndices,
+                    mProximityCorrectOn, mProximityThresholdSquare, allKeys);
+        }
+
         int primaryIndex = LatinKeyboardBaseView.NOT_A_KEY;
         int closestKey = LatinKeyboardBaseView.NOT_A_KEY;
         int closestKeyDist = mProximityThresholdSquare + 1;
         int[] distances = mDistances;
         Arrays.fill(distances, Integer.MAX_VALUE);
-        int [] nearestKeyIndices = mKeyboard.getNearestKeys(touchX, touchY);
         final int keyCount = nearestKeyIndices.length;
         for (int i = 0; i < keyCount; i++) {
             final Key key = keys[nearestKeyIndices[i]];

@@ -662,6 +662,7 @@ public class LatinKeyboard extends Keyboard {
     void setPreferredLetters(int[] frequencies) {
         mPrefLetterFrequencies = frequencies;
         mPrefLetter = 0;
+        SmartTouchEngine.getInstance().updateNextLetterPriors(frequencies);
     }
 
     void keyReleased() {
@@ -714,7 +715,7 @@ public class LatinKeyboard extends Keyboard {
                     return insideSpace;
                 }
             }
-        } else if (mPrefLetterFrequencies != null) {
+        } else if (mPrefLetterFrequencies != null && !SmartTouchEngine.getInstance().isEnabled()) {
             // New coordinate? Reset
             if (mPrefLetterX != x || mPrefLetterY != y) {
                 mPrefLetter = 0;
