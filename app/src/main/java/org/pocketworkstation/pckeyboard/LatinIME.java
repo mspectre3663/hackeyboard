@@ -1489,6 +1489,8 @@ public class LatinIME extends InputMethodService implements
                 return;
             ExtractedTextRequest etr = new ExtractedTextRequest();
             etr.token = 0; // anything is fine here
+            etr.hintMaxChars = 64;
+            etr.hintMaxLines = 2;
             ExtractedText et = ic.getExtractedText(etr, 0);
             if (et == null)
                 return;
@@ -1497,7 +1499,8 @@ public class LatinIME extends InputMethodService implements
             mLastSelectionEnd = et.startOffset + et.selectionEnd;
 
             // Then look for possible corrections in a delayed fashion
-            if (!TextUtils.isEmpty(et.text) && isCursorTouchingWord()) {
+            if ((et.selectionStart > 0 || et.selectionEnd > 0 || !TextUtils.isEmpty(et.text))
+                    && isCursorTouchingWord()) {
                 postUpdateOldSuggestions();
             }
         }
@@ -2890,21 +2893,20 @@ public class LatinIME extends InputMethodService implements
             abortCorrection(false);
         }
 
-        if (isAlphabet(primaryCode) && isPredictionOn()
+        if (!mPredicting && isAlphabet(primaryCode) && isPredictionOn()
                 && !mModCtrl && !mModAlt && !mModMeta
                 && !isCursorTouchingWord()) {
-            if (!mPredicting) {
-                mPredicting = true;
-                mComposing.setLength(0);
-                saveWordInHistory(mBestWord);
-                mWord.reset();
-            }
+            mPredicting = true;
+            mComposing.setLength(0);
+            saveWordInHistory(mBestWord);
+            mWord.reset();
         }
 
         if (mModCtrl || mModAlt || mModMeta) {
             commitTyped(getCurrentInputConnection(), true); // sets mPredicting=false
         }
 
+        final EditorInfo ei = getCurrentInputEditorInfo();
         if (mPredicting) {
             if (isShiftCapsMode()
                     && mKeyboardSwitcher.isAlphabetMode()
@@ -2919,8 +2921,7 @@ public class LatinIME extends InputMethodService implements
             if (ic != null) {
                 // If it's the first letter, make note of auto-caps state
                 if (mWord.size() == 1) {
-                    mWord.setAutoCapitalized(getCursorCapsMode(ic,
-                            getCurrentInputEditorInfo()) != 0);
+                    mWord.setAutoCapitalized(getCursorCapsMode(ic, ei) != 0);
                 }
                 ic.setComposingText(mComposing, 1);
             }
@@ -2928,7 +2929,14 @@ public class LatinIME extends InputMethodService implements
         } else {
             sendModifiableKeyChar((char) primaryCode);
         }
-        updateShiftKeyState(getCurrentInputEditorInfo());
+        boolean skipMidWordShiftSync = mPredicting && mComposing.length() > 1
+                && getShiftState() == Keyboard.SHIFT_OFF
+                && !mShiftKeyState.isChording()
+                && !mModCtrl && !mModAlt && !mModMeta && !mModFn
+                && (ei == null || (ei.inputType & EditorInfo.TYPE_TEXT_FLAG_CAP_CHARACTERS) == 0);
+        if (!skipMidWordShiftSync) {
+            updateShiftKeyState(ei);
+        }
         TextEntryState.typedCharacter((char) primaryCode,
                 isWordSeparator(primaryCode));
     }
@@ -3032,6 +3040,9 @@ public class LatinIME extends InputMethodService implements
         final String resultCopy = result.toString();
         TypedWordAlternatives entry = new TypedWordAlternatives(resultCopy,
                 new WordComposer(mWord));
+        while (mWordHistory.size() >= 24) {
+            mWordHistory.remove(0);
+        }
         mWordHistory.add(entry);
     }
 
@@ -3398,11 +3409,6 @@ public class LatinIME extends InputMethodService implements
         if (ic == null)
             return;
         if (!mPredicting) {
-            // Extract the selected or touching text
-            EditingUtil.SelectedWord touching = EditingUtil
-                    .getWordAtCursorOrSelection(ic, mLastSelectionStart,
-                            mLastSelectionEnd, mWordSeparators);
-
             abortCorrection(true);
             setNextSuggestions(); // Show the punctuation suggestions list
         } else {
@@ -3428,6 +3434,11 @@ public class LatinIME extends InputMethodService implements
             combined.addAll(mSuggestPuncList);
         }
         mNextSuggestionsList = combined;
+        if (mCandidateView != null
+                && !mCandidateView.isShowingAddToDictionaryHint()
+                && combined.equals(mCandidateView.getSuggestions())) {
+            return;
+        }
         setSuggestions(combined, false, false, false);
     }
 

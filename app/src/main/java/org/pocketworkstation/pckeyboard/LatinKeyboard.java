@@ -833,13 +833,16 @@ public class LatinKeyboard extends Keyboard {
     private int getTextSizeFromTheme(int style, int defValue) {
         TypedArray array = mContext.getTheme().obtainStyledAttributes(
                 style, new int[] { android.R.attr.textSize });
-        int resId = array.getResourceId(0, 0);
-        if (resId >= array.length()) {
-            Log.i(TAG, "getTextSizeFromTheme error: resId " + resId + " > " + array.length());
-            return defValue;
+        try {
+            int resId = array.getResourceId(0, 0);
+            if (resId >= array.length()) {
+                Log.i(TAG, "getTextSizeFromTheme error: resId " + resId + " > " + array.length());
+                return defValue;
+            }
+            return array.getDimensionPixelSize(resId, defValue);
+        } finally {
+            array.recycle();
         }
-        int textSize = array.getDimensionPixelSize(resId, defValue);
-        return textSize;
     }
 
     // TODO LatinKey could be static class

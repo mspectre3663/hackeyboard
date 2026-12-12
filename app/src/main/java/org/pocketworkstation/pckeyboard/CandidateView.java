@@ -235,18 +235,25 @@ public class CandidateView extends View {
 
         boolean existsAutoCompletion = false;
 
+        final Context ctx = getContext();
+        final boolean localeIsPersian = (LatinIME.sKeyboardSettings != null
+                && FontUtils.isPersianLocale(LatinIME.sKeyboardSettings.inputLocale));
+        final Typeface faNormTf = FontUtils.getPersianTypeface(ctx);
+        final Typeface faBoldTf = FontUtils.getPersianBoldTypeface(ctx);
+        final Typeface enRawNormTf = FontUtils.getEnglishTypeface(ctx);
+        final Typeface enRawBoldTf = FontUtils.getEnglishBoldTypeface(ctx);
+        final Typeface enNormTf = (enRawNormTf != null) ? enRawNormTf : Typeface.DEFAULT;
+        final Typeface enBoldTf = (enRawBoldTf != null) ? enRawBoldTf : Typeface.DEFAULT_BOLD;
+
         int x = 0;
         for (int i = 0; i < count; i++) {
             CharSequence suggestion = mSuggestions.get(i);
             if (suggestion == null) continue;
             final int wordLength = suggestion.length();
 
-            boolean isPersian = (LatinIME.sKeyboardSettings != null && FontUtils.isPersianLocale(LatinIME.sKeyboardSettings.inputLocale))
-                    || FontUtils.containsPersian(suggestion);
-            Typeface normTypeface = isPersian ? FontUtils.getPersianTypeface(getContext())
-                    : (FontUtils.getEnglishTypeface(getContext()) != null ? FontUtils.getEnglishTypeface(getContext()) : Typeface.DEFAULT);
-            Typeface boldTypeface = isPersian ? FontUtils.getPersianBoldTypeface(getContext())
-                    : (FontUtils.getEnglishBoldTypeface(getContext()) != null ? FontUtils.getEnglishBoldTypeface(getContext()) : Typeface.DEFAULT_BOLD);
+            boolean isPersian = localeIsPersian || FontUtils.containsPersian(suggestion);
+            Typeface normTypeface = isPersian ? faNormTf : enNormTf;
+            Typeface boldTypeface = isPersian ? faBoldTf : enBoldTf;
 
             paint.setColor(mColorNormal);
             if (mHaveMinimalSuggestion 
@@ -311,7 +318,6 @@ public class CandidateView extends View {
             if (scrollX >= mTargetScrollX) {
                 scrollX = mTargetScrollX;
                 scrollTo(scrollX, getScrollY());
-                requestLayout();
             } else {
                 scrollTo(scrollX, getScrollY());
             }
@@ -320,7 +326,6 @@ public class CandidateView extends View {
             if (scrollX <= mTargetScrollX) {
                 scrollX = mTargetScrollX;
                 scrollTo(scrollX, getScrollY());
-                requestLayout();
             } else {
                 scrollTo(scrollX, getScrollY());
             }
@@ -344,10 +349,9 @@ public class CandidateView extends View {
         scrollTo(0, getScrollY());
         mTargetScrollX = 0;
         mHaveMinimalSuggestion = haveMinimalSuggestion;
-        // Compute the total width
+        // Compute the total width without triggering a full IME window layout pass
         onDraw(null);
         invalidate();
-        requestLayout();
     }
 
     public boolean isShowingAddToDictionaryHint() {
@@ -436,7 +440,6 @@ public class CandidateView extends View {
             }
             mSelectedString = null;
             mSelectedIndex = -1;
-            requestLayout();
             hidePreview();
             invalidate();
             break;

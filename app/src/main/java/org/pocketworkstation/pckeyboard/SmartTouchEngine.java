@@ -75,13 +75,72 @@ public class SmartTouchEngine {
         }
     }
 
+    private static final char[] EMPTY_CHAR_ARRAY = new char[0];
+
+    private static final class GeoTables {
+        final KeyGeometry[] asciiGeo = new KeyGeometry[128];
+        final KeyGeometry[] arabicGeo = new KeyGeometry[256];
+        KeyGeometry zwnjGeo;
+        final char[][] asciiAdj = new char[128][];
+        final char[][] arabicAdj = new char[256][];
+        final Map<Character, KeyGeometry> mapGeo;
+        final Map<Character, char[]> mapAdj;
+        final boolean isEmpty;
+
+        GeoTables(Map<Character, KeyGeometry> geo, Map<Character, char[]> adj) {
+            this.mapGeo = geo;
+            this.mapAdj = adj;
+            this.isEmpty = geo.isEmpty();
+            for (Map.Entry<Character, KeyGeometry> e : geo.entrySet()) {
+                char ch = e.getKey();
+                if (ch < 128) {
+                    asciiGeo[ch] = e.getValue();
+                } else if (ch >= 0x0600 && ch <= 0x06FF) {
+                    arabicGeo[ch - 0x0600] = e.getValue();
+                } else if (ch == '\u200C') {
+                    zwnjGeo = e.getValue();
+                }
+            }
+            if (adj != null) {
+                for (Map.Entry<Character, char[]> e : adj.entrySet()) {
+                    char ch = e.getKey();
+                    if (ch < 128) {
+                        asciiAdj[ch] = e.getValue();
+                    } else if (ch >= 0x0600 && ch <= 0x06FF) {
+                        arabicAdj[ch - 0x0600] = e.getValue();
+                    }
+                }
+            }
+        }
+
+        KeyGeometry getGeo(char ch) {
+            if (ch < 128) return asciiGeo[ch];
+            if (ch >= 0x0600 && ch <= 0x06FF) return arabicGeo[ch - 0x0600];
+            if (ch == '\u200C') return zwnjGeo;
+            return mapGeo.get(ch);
+        }
+
+        char[] getAdj(char ch) {
+            if (ch < 128) return asciiAdj[ch];
+            if (ch >= 0x0600 && ch <= 0x06FF) return arabicAdj[ch - 0x0600];
+            return mapAdj != null ? mapAdj.get(ch) : null;
+        }
+    }
+
     private static final Map<Character, KeyGeometry> STATIC_FA_GEOMETRY = new HashMap<Character, KeyGeometry>();
     private static final Map<Character, KeyGeometry> STATIC_EN_GEOMETRY = new HashMap<Character, KeyGeometry>();
     private static final Map<Character, char[]> STATIC_FA_ADJ = new HashMap<Character, char[]>();
     private static final Map<Character, char[]> STATIC_EN_ADJ = new HashMap<Character, char[]>();
+    private static final GeoTables STATIC_FA_TABLES;
+    private static final GeoTables STATIC_EN_TABLES;
+    private static final GeoTables EMPTY_TABLES = new GeoTables(
+            Collections.<Character, KeyGeometry>emptyMap(),
+            Collections.<Character, char[]>emptyMap());
 
     static {
         initStaticGeometries();
+        STATIC_FA_TABLES = new GeoTables(STATIC_FA_GEOMETRY, STATIC_FA_ADJ);
+        STATIC_EN_TABLES = new GeoTables(STATIC_EN_GEOMETRY, STATIC_EN_ADJ);
     }
 
     private static void initStaticGeometries() {
@@ -167,12 +226,10 @@ public class SmartTouchEngine {
         }
     }
 
-    private volatile Map<Character, KeyGeometry> mLiveFaGeometry = STATIC_FA_GEOMETRY;
-    private volatile Map<Character, KeyGeometry> mLiveEnGeometry = STATIC_EN_GEOMETRY;
-    private volatile Map<Character, char[]> mLiveFaAdj = STATIC_FA_ADJ;
-    private volatile Map<Character, char[]> mLiveEnAdj = STATIC_EN_ADJ;
-    private volatile Map<Character, KeyGeometry> mFaLivePixels = Collections.emptyMap();
-    private volatile Map<Character, KeyGeometry> mEnLivePixels = Collections.emptyMap();
+    private volatile GeoTables mLiveFaTables = STATIC_FA_TABLES;
+    private volatile GeoTables mLiveEnTables = STATIC_EN_TABLES;
+    private volatile GeoTables mFaLivePixTables = EMPTY_TABLES;
+    private volatile GeoTables mEnLivePixTables = EMPTY_TABLES;
 
     private volatile boolean mCurrentLayoutIsAlphabet = true;
     private volatile boolean mCurrentLayoutIsPersian = false;
@@ -222,12 +279,10 @@ public class SmartTouchEngine {
         Arrays.fill(mNextPriors, 0f);
         mZwnjPrior = 0f;
         mHasPriors = false;
-        mLiveFaGeometry = STATIC_FA_GEOMETRY;
-        mLiveEnGeometry = STATIC_EN_GEOMETRY;
-        mLiveFaAdj = STATIC_FA_ADJ;
-        mLiveEnAdj = STATIC_EN_ADJ;
-        mFaLivePixels = Collections.emptyMap();
-        mEnLivePixels = Collections.emptyMap();
+        mLiveFaTables = STATIC_FA_TABLES;
+        mLiveEnTables = STATIC_EN_TABLES;
+        mFaLivePixTables = EMPTY_TABLES;
+        mEnLivePixTables = EMPTY_TABLES;
         mCurrentLayoutIsAlphabet = true;
         mCurrentLayoutIsPersian = false;
     }
@@ -368,15 +423,15 @@ public class SmartTouchEngine {
 
             Map<Character, char[]> adj = new HashMap<Character, char[]>();
             buildAdjacencyMap(newGeo, adj);
-            mLiveFaGeometry = newGeo;
-            mLiveFaAdj = adj;
-            mFaLivePixels = newGeo;
+            GeoTables liveTables = new GeoTables(newGeo, adj);
+            mLiveFaTables = liveTables;
+            mFaLivePixTables = liveTables;
         } else {
             Map<Character, char[]> adj = new HashMap<Character, char[]>();
             buildAdjacencyMap(newGeo, adj);
-            mLiveEnGeometry = newGeo;
-            mLiveEnAdj = adj;
-            mEnLivePixels = newGeo;
+            GeoTables liveTables = new GeoTables(newGeo, adj);
+            mLiveEnTables = liveTables;
+            mEnLivePixTables = liveTables;
         }
     }
 
@@ -390,20 +445,38 @@ public class SmartTouchEngine {
         if (ca == cb) return 0.0f;
         if (isPersian && isVariantPair(ca, cb)) return 0.15f;
 
-        Map<Character, KeyGeometry> geo = isPersian ? mLiveFaGeometry : mLiveEnGeometry;
-        KeyGeometry gA = geo.get(ca);
-        KeyGeometry gB = geo.get(cb);
+        GeoTables tables = isPersian ? mLiveFaTables : mLiveEnTables;
+        KeyGeometry gA = tables.getGeo(ca);
+        KeyGeometry gB = tables.getGeo(cb);
         if (gA == null || gB == null) {
-            Map<Character, KeyGeometry> fallback = isPersian ? STATIC_FA_GEOMETRY : STATIC_EN_GEOMETRY;
-            gA = fallback.get(ca);
-            gB = fallback.get(cb);
+            GeoTables fallback = isPersian ? STATIC_FA_TABLES : STATIC_EN_TABLES;
+            gA = fallback.getGeo(ca);
+            gB = fallback.getGeo(cb);
         }
         if (gA == null || gB == null) return 3.5f;
-        return (float) Math.hypot(gA.normX - gB.normX, gA.normY - gB.normY);
+        float dx = gA.normX - gB.normX;
+        float dy = gA.normY - gB.normY;
+        return (float) Math.sqrt(dx * dx + dy * dy);
     }
 
     public boolean isSpatiallyClose(char a, char b, boolean isPersian) {
-        return getKeyDistanceNorm(a, b, isPersian) <= 1.55f;
+        char ca = normalizeCharForLayout(a);
+        char cb = normalizeCharForLayout(b);
+        if (ca == cb) return true;
+        if (isPersian && isVariantPair(ca, cb)) return true;
+
+        GeoTables tables = isPersian ? mLiveFaTables : mLiveEnTables;
+        KeyGeometry gA = tables.getGeo(ca);
+        KeyGeometry gB = tables.getGeo(cb);
+        if (gA == null || gB == null) {
+            GeoTables fallback = isPersian ? STATIC_FA_TABLES : STATIC_EN_TABLES;
+            gA = fallback.getGeo(ca);
+            gB = fallback.getGeo(cb);
+        }
+        if (gA == null || gB == null) return false;
+        float dx = gA.normX - gB.normX;
+        float dy = gA.normY - gB.normY;
+        return (dx * dx + dy * dy) <= (1.55f * 1.55f);
     }
 
     /**
@@ -418,11 +491,11 @@ public class SmartTouchEngine {
                 || touchY == LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE) {
             return -1f;
         }
-        Map<Character, KeyGeometry> pix = isPersian ? mFaLivePixels : mEnLivePixels;
-        if (pix.isEmpty()) return -1f;
+        GeoTables pix = isPersian ? mFaLivePixTables : mEnLivePixTables;
+        if (pix.isEmpty) return -1f;
 
         char norm = normalizeCharForLayout(expectedChar);
-        KeyGeometry g = pix.get(norm);
+        KeyGeometry g = pix.getGeo(norm);
         if (g == null || g.rawWidth <= 0f || g.rawHeight <= 0f) return -1f;
 
         float avgW = isPersian ? mFaAvgKeyWidth : mEnAvgKeyWidth;
@@ -435,27 +508,30 @@ public class SmartTouchEngine {
 
         float dx = (adjX - g.rawCenterX) / Math.max(1f, g.rawWidth * 0.5f);
         float dy = (adjY - g.rawCenterY) / Math.max(1f, g.rawHeight * 0.5f);
-        float normDist = (float) Math.hypot(dx, dy);
+        float normDistSq = dx * dx + dy * dy;
+        if (normDistSq > 2.45f * 2.45f) {
+            return -1f;
+        }
+        float normDist = (float) Math.sqrt(normDistSq);
 
         if (normDist <= 1.0f) {
             return 0.10f + 0.14f * normDist; // 0.10 .. 0.24
         } else if (normDist <= 1.65f) {
             return 0.24f + 0.20f * (normDist - 1.0f); // 0.24 .. 0.37
-        } else if (normDist <= 2.45f) {
+        } else {
             return 0.37f + 0.30f * (normDist - 1.65f); // 0.37 .. 0.61
         }
-        return -1f;
     }
 
     public char[] getAdjacentChars(char c, boolean isPersian, int maxCount) {
         char nc = normalizeCharForLayout(c);
-        Map<Character, char[]> adj = isPersian ? mLiveFaAdj : mLiveEnAdj;
-        char[] res = adj.get(nc);
+        GeoTables tables = isPersian ? mLiveFaTables : mLiveEnTables;
+        char[] res = tables.getAdj(nc);
         if (res == null) {
-            adj = isPersian ? STATIC_FA_ADJ : STATIC_EN_ADJ;
-            res = adj.get(nc);
+            GeoTables fallback = isPersian ? STATIC_FA_TABLES : STATIC_EN_TABLES;
+            res = fallback.getAdj(nc);
         }
-        if (res == null) return new char[0];
+        if (res == null) return EMPTY_CHAR_ARRAY;
         if (res.length <= maxCount) return res;
         return Arrays.copyOf(res, maxCount);
     }
@@ -550,8 +626,8 @@ public class SmartTouchEngine {
     public void recordTouchSample(int expectedChar, int rawX, int rawY, boolean isPersian) {
         if (!isEnabled() || expectedChar <= 32) return;
         char nc = normalizeCharForLayout(expectedChar);
-        Map<Character, KeyGeometry> pix = isPersian ? mFaLivePixels : mEnLivePixels;
-        KeyGeometry g = pix.get(nc);
+        GeoTables pix = isPersian ? mFaLivePixTables : mEnLivePixTables;
+        KeyGeometry g = pix.getGeo(nc);
         if (g == null || g.rawWidth <= 0f || g.rawHeight <= 0f) return;
 
         float errX = (rawX - g.rawCenterX) / g.rawWidth;

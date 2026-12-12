@@ -23,7 +23,6 @@ import android.view.inputmethod.InputConnection;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.regex.Pattern;
 
 /**
  * Utility methods to deal with editing text through an InputConnection.
@@ -65,8 +64,10 @@ public class EditingUtil {
     }
 
     private static int getCursorPosition(InputConnection connection) {
-        ExtractedText extracted = connection.getExtractedText(
-            new ExtractedTextRequest(), 0);
+        ExtractedTextRequest req = new ExtractedTextRequest();
+        req.hintMaxChars = 1;
+        req.hintMaxLines = 1;
+        ExtractedText extracted = connection.getExtractedText(req, 0);
         if (extracted == null) {
           return -1;
         }
@@ -138,8 +139,8 @@ public class EditingUtil {
         if (connection == null || sep == null) {
             return null;
         }
-        CharSequence before = connection.getTextBeforeCursor(1000, 0);
-        CharSequence after = connection.getTextAfterCursor(1000, 0);
+        CharSequence before = connection.getTextBeforeCursor(128, 0);
+        CharSequence after = connection.getTextAfterCursor(128, 0);
         if (before == null || after == null) {
             return null;
         }
@@ -152,12 +153,11 @@ public class EditingUtil {
         int end = -1;
         while (++end < after.length() && !isWhitespace(after.charAt(end), sep));
 
-        int cursor = getCursorPosition(connection);
-        if (start >= 0 && cursor + end <= after.length() + before.length()) {
-            String word = before.toString().substring(start, before.length())
-                    + after.toString().substring(0, end);
+        if (start >= 0 && start <= before.length() && end >= 0 && end <= after.length()) {
+            String word = before.subSequence(start, before.length()).toString()
+                    + after.subSequence(0, end).toString();
 
-            Range returnRange = range != null? range : new Range();
+            Range returnRange = range != null ? range : new Range();
             returnRange.charsBefore = before.length() - start;
             returnRange.charsAfter = end;
             returnRange.word = word;
@@ -168,28 +168,46 @@ public class EditingUtil {
     }
 
     private static boolean isWhitespace(int code, String whitespace) {
-        return whitespace.contains(String.valueOf((char) code));
+        return whitespace.indexOf(code) >= 0;
     }
-
-    private static final Pattern spaceRegex = Pattern.compile("\\s+");
 
     public static CharSequence getPreviousWord(InputConnection connection,
             String sentenceSeperators) {
-        //TODO: Should fix this. This could be slow!
+        if (connection == null) return null;
         CharSequence prev = connection.getTextBeforeCursor(LOOKBACK_CHARACTER_NUM, 0);
-        if (prev == null) {
+        if (prev == null || prev.length() == 0) {
             return null;
         }
-        String[] w = spaceRegex.split(prev);
-        if (w.length >= 2 && w[w.length-2].length() > 0) {
-            char lastChar = w[w.length-2].charAt(w[w.length-2].length() -1);
-            if (sentenceSeperators.contains(String.valueOf(lastChar))) {
-                return null;
-            }
-            return w[w.length-2];
-        } else {
+        int idx = prev.length();
+        // Match Pattern("\\s+").split(prev) which strips trailing empty tokens
+        while (idx > 0 && Character.isWhitespace(prev.charAt(idx - 1))) {
+            idx--;
+        }
+        if (idx == 0) return null;
+        // Skip current/last token w[w.length - 1]
+        while (idx > 0 && !Character.isWhitespace(prev.charAt(idx - 1))) {
+            idx--;
+        }
+        // Must have whitespace separating previous token from last token
+        int endPrev = idx;
+        while (endPrev > 0 && Character.isWhitespace(prev.charAt(endPrev - 1))) {
+            endPrev--;
+        }
+        if (endPrev == idx || endPrev == 0) {
             return null;
         }
+        int startPrev = endPrev;
+        while (startPrev > 0 && !Character.isWhitespace(prev.charAt(startPrev - 1))) {
+            startPrev--;
+        }
+        if (startPrev >= endPrev) {
+            return null;
+        }
+        char lastChar = prev.charAt(endPrev - 1);
+        if (sentenceSeperators != null && sentenceSeperators.indexOf(lastChar) >= 0) {
+            return null;
+        }
+        return prev.subSequence(startPrev, endPrev);
     }
 
     public static class SelectedWord {
@@ -206,7 +224,7 @@ public class EditingUtil {
      * @return true if the character is at a word boundary, false otherwise
      */
     private static boolean isWordBoundary(CharSequence singleChar, String wordSeparators) {
-        return TextUtils.isEmpty(singleChar) || wordSeparators.contains(singleChar);
+        return TextUtils.isEmpty(singleChar) || wordSeparators.indexOf(singleChar.charAt(0)) >= 0;
     }
 
     /**
@@ -251,7 +269,7 @@ public class EditingUtil {
             // Is any part of the selection a separator? If so, return null.
             final int length = touching.length();
             for (int i = 0; i < length; i++) {
-                if (wordSeparators.contains(touching.subSequence(i, i + 1))) {
+                if (wordSeparators.indexOf(touching.charAt(i)) >= 0) {
                     return null;
                 }
             }

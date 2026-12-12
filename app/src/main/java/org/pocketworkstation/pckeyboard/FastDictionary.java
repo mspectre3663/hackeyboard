@@ -38,10 +38,10 @@ public class FastDictionary extends Dictionary {
 
     private static final int MAX_RESULTS_TO_SEND = 20;
     private static final int SINGLE_CHAR_BUCKET_LIMIT = 240;
-    private static final int TOP_WORDS_OMIT_FIRST_SCAN_LIMIT = 4000;
+    private static final int TOP_WORDS_OMIT_FIRST_SCAN_LIMIT = 2500;
     private static final int EXACT_BUCKET_SCAN_LIMIT = 1000;
     private static final int FUZZY_BUCKET_SCAN_LIMIT = 220;
-    private static final int DOUBLE_FUZZY_BUCKET_SCAN_LIMIT = 100;
+    private static final int DOUBLE_FUZZY_BUCKET_SCAN_LIMIT = 80;
 
     private static final int RARE_WORD_OVERRIDE_THRESHOLD = 800;
     private static final int OVERRIDE_FREQ_RATIO = 50;
@@ -149,6 +149,80 @@ public class FastDictionary extends Dictionary {
             this.fullEditCost = fullEditCost;
         }
     }
+
+    private static final class IntSeenSet {
+        private int[] mTable;
+        private int mMask;
+        private int mSize;
+
+        IntSeenSet(int initialCapacityPow2) {
+            mTable = new int[initialCapacityPow2];
+            java.util.Arrays.fill(mTable, -1);
+            mMask = initialCapacityPow2 - 1;
+        }
+
+        void clear() {
+            if (mSize > 0) {
+                java.util.Arrays.fill(mTable, -1);
+                mSize = 0;
+            }
+        }
+
+        boolean add(int val) {
+            if ((mSize + 1) * 2 >= mTable.length) {
+                rehash();
+            }
+            int idx = mix(val) & mMask;
+            while (true) {
+                int cur = mTable[idx];
+                if (cur == -1) {
+                    mTable[idx] = val;
+                    mSize++;
+                    return true;
+                }
+                if (cur == val) {
+                    return false;
+                }
+                idx = (idx + 1) & mMask;
+            }
+        }
+
+        private void rehash() {
+            int[] old = mTable;
+            int newCap = old.length * 2;
+            mTable = new int[newCap];
+            java.util.Arrays.fill(mTable, -1);
+            mMask = newCap - 1;
+            mSize = 0;
+            for (int v : old) {
+                if (v != -1) {
+                    add(v);
+                }
+            }
+        }
+
+        private static int mix(int x) {
+            x ^= (x >>> 16);
+            x *= 0x85ebca6b;
+            x ^= (x >>> 13);
+            return x;
+        }
+    }
+
+    private static final class DpScratch {
+        static final int MAX_DIM = 24;
+        final float[][] dp = new float[MAX_DIM][MAX_DIM];
+        final float[] delCosts = new float[MAX_DIM];
+        final float[] insCosts = new float[MAX_DIM];
+        final IntSeenSet seenSet = new IntSeenSet(4096);
+    }
+
+    private static final ThreadLocal<DpScratch> sScratch = new ThreadLocal<DpScratch>() {
+        @Override
+        protected DpScratch initialValue() {
+            return new DpScratch();
+        }
+    };
 
     private final LangDict mDictEn = new LangDict();
     private final LangDict mDictFa = new LangDict();
@@ -350,8 +424,10 @@ public class FastDictionary extends Dictionary {
             return;
         }
 
+        DpScratch scratch = sScratch.get();
+        IntSeenSet seenWordIndices = scratch.seenSet;
+        seenWordIndices.clear();
         ArrayList<ScoredCandidate> results = new ArrayList<ScoredCandidate>(64);
-        Set<Integer> seenWordIndices = new HashSet<Integer>(128);
 
         if (queryLen == 1) {
             collectSingleCharCandidates(dict, query, isPersian, smartTouch, seenWordIndices, results);
@@ -375,7 +451,6 @@ public class FastDictionary extends Dictionary {
             }
         });
 
-        String queryNoZwnj = isPersian ? normalizePersianWithoutZwnj(query) : query;
         float zwnjAccumPrior = 0f;
         int sent = 0;
         for (int i = 0; i < results.size() && sent < MAX_RESULTS_TO_SEND; i++) {
@@ -575,7 +650,7 @@ public class FastDictionary extends Dictionary {
     }
 
     private void collectSingleCharCandidates(LangDict dict, String query, boolean isPersian,
-            SmartTouchEngine smartTouch, Set<Integer> seen, ArrayList<ScoredCandidate> out) {
+            SmartTouchEngine smartTouch, IntSeenSet seen, ArrayList<ScoredCandidate> out) {
         char c0 = query.charAt(0);
         int[] exactBucket = dict.singleCharBuckets.get(query);
         if (exactBucket != null) {
@@ -617,7 +692,7 @@ public class FastDictionary extends Dictionary {
     }
 
     private void collectMultiCharCandidates(LangDict dict, WordComposer composer, String query,
-            boolean isPersian, SmartTouchEngine smartTouch, Set<Integer> seen,
+            boolean isPersian, SmartTouchEngine smartTouch, IntSeenSet seen,
             ArrayList<ScoredCandidate> out) {
         final int L = query.length();
         final int[][] touchCodes = new int[L][];
@@ -721,12 +796,14 @@ public class FastDictionary extends Dictionary {
         }
 
         // 7. Top frequent words scan for omitted 1st letter (e.g. "لام" -> "سلام")
-        if (searchQuery.length() >= 3) {
+        if (searchQuery.length() >= 3 && searchQuery.length() <= 8) {
             int scanTop = Math.min(dict.totalWords, TOP_WORDS_OMIT_FIRST_SCAN_LIMIT);
+            int minLen = searchQuery.length();
+            int maxLen = minLen + 1;
             for (int wIdx = 0; wIdx < scanTop; wIdx++) {
                 String w = dict.words[wIdx];
                 int wLen = w.length();
-                if (wLen < searchQuery.length() || wLen > searchQuery.length() + 1) continue;
+                if (wLen < minLen || wLen > maxLen) continue;
                 if (w.charAt(0) == q0) continue; // Already handled by buckets above
                 char w1 = w.charAt(1);
                 if (w1 == q0 || smartTouch.isSpatiallyClose(w1, q0, isPersian)) {
@@ -823,18 +900,21 @@ public class FastDictionary extends Dictionary {
 
     private char[] collectNearbyChars(char c, int[] touchCodes, boolean isPersian,
             SmartTouchEngine smartTouch, int maxCount) {
-        ArrayList<Character> list = new ArrayList<Character>(maxCount + 4);
+        char[] buf = new char[Math.min(16, maxCount + 4)];
+        int count = 0;
         if (isPersian) {
-            if (c == 'ا') list.add('آ');
-            else if (c == 'آ') list.add('ا');
-            else if (c == 'ت') list.add('ث');
-            else if (c == 'ث') list.add('ت');
-            else if (c == 'ز') list.add('ژ');
-            else if (c == 'ژ') list.add('ز');
-            else if (c == 'د') list.add('ذ');
-            else if (c == 'ذ') list.add('د');
-            else if (c == 'ی') list.add('ئ');
-            else if (c == 'و') list.add('ؤ');
+            char variant = 0;
+            if (c == 'ا') variant = 'آ';
+            else if (c == 'آ') variant = 'ا';
+            else if (c == 'ت') variant = 'ث';
+            else if (c == 'ث') variant = 'ت';
+            else if (c == 'ز') variant = 'ژ';
+            else if (c == 'ژ') variant = 'ز';
+            else if (c == 'د') variant = 'ذ';
+            else if (c == 'ذ') variant = 'د';
+            else if (c == 'ی') variant = 'ئ';
+            else if (c == 'و') variant = 'ؤ';
+            if (variant != 0) buf[count++] = variant;
         }
         if (touchCodes != null) {
             for (int code : touchCodes) {
@@ -842,42 +922,58 @@ public class FastDictionary extends Dictionary {
                 char tc = isPersian
                         ? SmartTouchEngine.normalizeCharForLayout(code)
                         : Character.toLowerCase((char) code);
-                if (tc != c && !list.contains(tc)) {
-                    list.add(tc);
+                if (tc != c && !containsChar(buf, count, tc)) {
+                    buf[count++] = tc;
+                    if (count >= buf.length) break;
                 }
             }
         }
-        char[] adj = smartTouch.getAdjacentChars(c, isPersian, maxCount);
-        for (char ac : adj) {
-            if (ac != c && !list.contains(ac)) {
-                list.add(ac);
+        if (count < maxCount) {
+            char[] adj = smartTouch.getAdjacentChars(c, isPersian, maxCount);
+            for (char ac : adj) {
+                if (ac != c && !containsChar(buf, count, ac)) {
+                    buf[count++] = ac;
+                    if (count >= maxCount || count >= buf.length) break;
+                }
             }
         }
-        int limit = Math.min(maxCount, list.size());
+        int limit = Math.min(maxCount, count);
         char[] out = new char[limit];
-        for (int i = 0; i < limit; i++) {
-            out[i] = list.get(i);
-        }
+        System.arraycopy(buf, 0, out, 0, limit);
         return out;
+    }
+
+    private static boolean containsChar(char[] arr, int len, char target) {
+        for (int i = 0; i < len; i++) {
+            if (arr[i] == target) return true;
+        }
+        return false;
     }
 
     private void scoreBucket(LangDict dict, int[] bucket, int maxScan, boolean exactBucketMode,
             String query, String searchQuery, int[][] touchCodes, int[] touchXs, int[] touchYs,
-            boolean isPersian, SmartTouchEngine smartTouch, Set<Integer> seen,
+            boolean isPersian, SmartTouchEngine smartTouch, IntSeenSet seen,
             ArrayList<ScoredCandidate> out) {
         final int L = query.length();
         final int Ls = searchQuery.length();
-        int limit = Math.min(bucket.length, maxScan);
+        final int maxLenDiff = (Ls >= 5) ? 2 : 1;
+        final int limit = Math.min(bucket.length, maxScan);
         for (int i = 0; i < limit; i++) {
             int wIdx = bucket[i];
-            if (!seen.add(wIdx)) continue;
             String w = dict.words[wIdx];
+            int M = w.length();
+            boolean canFullMatch = Math.abs(M - Ls) <= maxLenDiff && Math.max(L, M) <= 18;
+            boolean canPrefixMatch = M > Ls && M <= Ls + 7 && Ls <= 12
+                    && (w.startsWith(searchQuery) || (Ls >= 2 && L == Ls));
+            if (!canFullMatch && !canPrefixMatch) {
+                continue;
+            }
             if (exactBucketMode && i >= 350) {
-                int M = w.length();
                 if (Math.abs(M - Ls) > 2 && !(M > Ls && w.startsWith(searchQuery))) {
                     continue;
                 }
             }
+            if (!seen.add(wIdx)) continue;
             evaluateAndAddCandidate(dict, wIdx, w, query, searchQuery,
                     touchCodes, touchXs, touchYs, isPersian, smartTouch, out);
         }
@@ -901,7 +997,7 @@ public class FastDictionary extends Dictionary {
         if (Math.abs(M - Ls) <= maxLenDiff && Math.max(L, M) <= 18) {
             float maxCost = (L <= 3) ? 1.05f : (L <= 5 ? 1.50f : 2.10f);
             float fullCost = computeSpatialEditCost(query, w, M, touchCodes, touchXs, touchYs,
-                    isPersian, smartTouch);
+                    isPersian, smartTouch, maxCost);
             if (fullCost <= maxCost) {
                 int s = baseFreq - Math.round(fullCost * 95.0f);
                 if (fullCost == 0.0f) {
@@ -935,9 +1031,9 @@ public class FastDictionary extends Dictionary {
                 }
             } else if (Ls >= 2 && L == Ls) {
                 // At 2 chars only same-key variants (e.g. "اب"->"آبی") fuzzy-complete; >=3 chars allow neighbor slips
-                float prefixCost = computeSpatialEditCost(query, w, L, touchCodes, touchXs, touchYs,
-                        isPersian, smartTouch);
                 float maxPrefCost = (Ls == 2) ? 0.20f : (L <= 4 ? 0.65f : 0.90f);
+                float prefixCost = computeSpatialEditCost(query, w, L, touchCodes, touchXs, touchYs,
+                        isPersian, smartTouch, maxPrefCost);
                 if (prefixCost <= maxPrefCost) {
                     int s = baseFreq - Math.round(prefixCost * 95.0f) - Math.max(0, (M - L - 1) * 4);
                     if (s > bestScore) {
@@ -948,7 +1044,7 @@ public class FastDictionary extends Dictionary {
                 }
                 if (L >= 3 && M > L + 1 && w.charAt(0) == query.charAt(0)) {
                     float prefSkipCost = computeSpatialEditCost(query, w, L + 1, touchCodes, touchXs, touchYs,
-                            isPersian, smartTouch);
+                            isPersian, smartTouch, 0.68f);
                     if (prefSkipCost <= 0.68f) {
                         int s = baseFreq - Math.round(prefSkipCost * 95.0f) - Math.max(0, (M - (L + 1) - 1) * 4);
                         if (s > bestScore) {
@@ -968,11 +1064,12 @@ public class FastDictionary extends Dictionary {
 
     /**
      * Weighted spatial Optimal String Alignment (Damerau-Levenshtein) cost between
-     * {@code query} and {@code target[0..targetLen)}.
+     * {@code query} and {@code target[0..targetLen)}, with zero-allocation scratch DP buffers
+     * and early lower-bound pruning when minimum row cost exceeds {@code maxCost}.
      */
     private float computeSpatialEditCost(String query, String target, int targetLen,
             int[][] touchCodes, int[] touchXs, int[] touchYs,
-            boolean isPersian, SmartTouchEngine smartTouch) {
+            boolean isPersian, SmartTouchEngine smartTouch, float maxCost) {
         final int n = query.length();
         final int m = targetLen;
         if (n == 0) return m;
@@ -983,40 +1080,66 @@ public class FastDictionary extends Dictionary {
             return 0.0f;
         }
 
-        final float[][] dp = new float[n + 1][m + 1];
+        final DpScratch scratch = sScratch.get();
+        final boolean useScratch = (n < DpScratch.MAX_DIM && m < DpScratch.MAX_DIM);
+        final float[][] dp = useScratch ? scratch.dp : new float[n + 1][m + 1];
+        final float[] delCosts = useScratch ? scratch.delCosts : new float[n];
+        final float[] insCosts = useScratch ? scratch.insCosts : new float[m];
+
+        dp[0][0] = 0f;
         for (int i = 1; i <= n; i++) {
-            dp[i][0] = dp[i - 1][0] + deletionCost(query, i - 1, isPersian, smartTouch);
+            float dCost = deletionCost(query, i - 1, isPersian, smartTouch);
+            delCosts[i - 1] = dCost;
+            dp[i][0] = dp[i - 1][0] + dCost;
         }
         for (int j = 1; j <= m; j++) {
-            dp[0][j] = dp[0][j - 1] + insertionCost(target, j - 1);
+            float iCost = insertionCost(target, j - 1);
+            insCosts[j - 1] = iCost;
+            dp[0][j] = dp[0][j - 1] + iCost;
         }
 
+        float prevRowMin = 0f;
         for (int i = 1; i <= n; i++) {
-            char qc = query.charAt(i - 1);
-            int[] tCodes = (touchCodes != null && (i - 1) < touchCodes.length) ? touchCodes[i - 1] : null;
-            int tx = (touchXs != null && (i - 1) < touchXs.length)
+            final char qc = query.charAt(i - 1);
+            final char qPrev = (i > 1) ? query.charAt(i - 2) : 0;
+            final float delCostI = delCosts[i - 1];
+            final int[] tCodes = (touchCodes != null && (i - 1) < touchCodes.length) ? touchCodes[i - 1] : null;
+            final int tx = (touchXs != null && (i - 1) < touchXs.length)
                     ? touchXs[i - 1] : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
-            int ty = (touchYs != null && (i - 1) < touchYs.length)
+            final int ty = (touchYs != null && (i - 1) < touchYs.length)
                     ? touchYs[i - 1] : LatinKeyboardBaseView.NOT_A_TOUCH_COORDINATE;
+
+            final float[] dpRow = dp[i];
+            final float[] dpPrev = dp[i - 1];
+            final float[] dpPrev2 = (i > 1) ? dp[i - 2] : null;
+
+            float curRowMin = dpRow[0];
             for (int j = 1; j <= m; j++) {
                 char wc = target.charAt(j - 1);
                 float sub = substitutionCost(qc, wc, tCodes, tx, ty, isPersian, smartTouch);
-                float cost = dp[i - 1][j - 1] + sub;
+                float cost = dpPrev[j - 1] + sub;
 
-                float del = dp[i - 1][j] + deletionCost(query, i - 1, isPersian, smartTouch);
+                float del = dpPrev[j] + delCostI;
                 if (del < cost) cost = del;
 
-                float ins = dp[i][j - 1] + insertionCost(target, j - 1);
+                float ins = dpRow[j - 1] + insCosts[j - 1];
                 if (ins < cost) cost = ins;
 
                 // Adjacent transposition (e.g. "teh" -> "the")
-                if (i > 1 && j > 1 && qc == target.charAt(j - 2) && query.charAt(i - 2) == wc) {
-                    float trans = dp[i - 2][j - 2] + 0.50f;
+                if (i > 1 && j > 1 && qc == target.charAt(j - 2) && qPrev == wc) {
+                    float trans = dpPrev2[j - 2] + 0.50f;
                     if (trans < cost) cost = trans;
                 }
 
-                dp[i][j] = cost;
+                dpRow[j] = cost;
+                if (cost < curRowMin) {
+                    curRowMin = cost;
+                }
             }
+            if (i >= 2 && curRowMin > maxCost && prevRowMin > maxCost) {
+                return maxCost + 1.0f;
+            }
+            prevRowMin = curRowMin;
         }
         return dp[n][m];
     }
@@ -1240,6 +1363,20 @@ public class FastDictionary extends Dictionary {
     public static String normalizePersian(String input) {
         if (input == null) return "";
         final int len = input.length();
+        boolean needsChange = false;
+        for (int i = 0; i < len; i++) {
+            char c = input.charAt(i);
+            if (c == '\u064A' || c == '\u0649' || c == '\u0643'
+                    || (c >= '\u06C0' && c <= '\u06C2')
+                    || (c >= '\u064B' && c <= '\u0652')
+                    || c == '\u0654') {
+                needsChange = true;
+                break;
+            }
+        }
+        if (!needsChange) {
+            return input;
+        }
         StringBuilder sb = new StringBuilder(len);
         for (int i = 0; i < len; i++) {
             char c = input.charAt(i);

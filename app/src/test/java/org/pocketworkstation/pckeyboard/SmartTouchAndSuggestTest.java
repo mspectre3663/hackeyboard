@@ -395,6 +395,56 @@ public class SmartTouchAndSuggestTest {
                 containsSuggestion(learned, "نویسی"));
     }
 
+    @Test
+    public void longSentenceTyping_remainsFastAndAccurate() {
+        String[] words = { "سلام", "خوبی", "چه", "خبر", "بیا", "بریم" };
+        // Warm up JIT / caches
+        mSuggest.getSuggestions(null, buildComposer("سلام"), false, null);
+
+        long startNs = System.nanoTime();
+        String prev = null;
+        for (int round = 0; round < 6; round++) {
+            for (String word : words) {
+                for (int len = 1; len <= word.length(); len++) {
+                    String prefix = word.substring(0, len);
+                    List<CharSequence> suggs = mSuggest.getSuggestions(null, buildComposer(prefix), false, prev);
+                    assertNotNull(suggs);
+                    assertFalse(suggs.isEmpty());
+                    assertEquals(prefix, suggs.get(0).toString());
+                }
+                assertTrue("Word " + word + " should remain valid", mFastDict.isValidWord(word));
+                prev = word;
+            }
+        }
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        // 6 rounds x 6 words x ~4 chars = ~138 full suggestion queries should stay well within budget
+        assertTrue("Long sentence suggestion queries took too long: " + elapsedMs + "ms", elapsedMs < 4000L);
+    }
+
+    @Test
+    public void editingUtil_getPreviousWord_handlesWhitespaceAndSeparators() {
+        assertPreviousWord("سلام ", null, ".,!?");
+        assertPreviousWord("سلام خوب", "سلام", ".,!?");
+        assertPreviousWord("سلام خوبی ", "سلام", ".,!?");
+        assertPreviousWord("  سلام   خوبی  ", "سلام", ".,!?");
+        assertPreviousWord("سلام. خوبی", null, ".,!?");
+        assertPreviousWord("سلام خوبی چه", "خوبی", ".,!?");
+    }
+
+    private static void assertPreviousWord(final String textBeforeCursor, String expected, String separators) {
+        android.view.inputmethod.BaseInputConnection mockIc =
+                new android.view.inputmethod.BaseInputConnection(
+                        new android.view.View(ApplicationProvider.getApplicationContext()), false) {
+                    @Override
+                    public CharSequence getTextBeforeCursor(int n, int flags) {
+                        int start = Math.max(0, textBeforeCursor.length() - n);
+                        return textBeforeCursor.substring(start);
+                    }
+                };
+        CharSequence actual = EditingUtil.getPreviousWord(mockIc, separators);
+        assertEquals(expected, actual != null ? actual.toString() : null);
+    }
+
     private static boolean containsSuggestion(List<CharSequence> suggestions, String target) {
         for (CharSequence cs : suggestions) {
             if (target.equals(cs.toString())) return true;
